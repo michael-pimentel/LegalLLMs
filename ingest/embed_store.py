@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import os
 import re
@@ -17,6 +18,8 @@ try:
 except Exception:  # pragma: no cover - fallback for offline environments
     SentenceTransformer = None  # type: ignore
 
+logger = logging.getLogger(__name__)
+
 
 class ChromaIngestor:
     def __init__(self, persist_dir: str | Path | None = None, embedding_model: str = "all-MiniLM-L6-v2") -> None:
@@ -25,19 +28,39 @@ class ChromaIngestor:
         self.client = chromadb.PersistentClient(path=str(self.persist_dir))
         self.collection = self.client.get_or_create_collection(name="legal_contracts")
         self.chunker = ContractChunker()
+        self.embedding_model = embedding_model
         self.embedder = None
-        if SentenceTransformer is not None:
+        if SentenceTransformer is None:
+            logger.warning(
+                "sentence-transformers is not installed; falling back to a hash-based "
+                "bag-of-words embedding. Retrieval quality will be significantly worse "
+                "than the intended '%s' embeddings.",
+                embedding_model,
+            )
+        else:
             try:
                 self.embedder = SentenceTransformer(embedding_model)
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "Failed to load sentence-transformers model '%s' (%s); falling back "
+                    "to a hash-based bag-of-words embedding. Retrieval quality will be "
+                    "significantly worse.",
+                    embedding_model,
+                    exc,
+                )
                 self.embedder = None
 
     def _embed_texts(self, texts: List[str]) -> List[List[float]]:
         if self.embedder is not None:
             try:
                 return self.embedder.encode(texts, convert_to_numpy=True).tolist()  # type: ignore[union-attr]
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "sentence-transformers encode() failed with model '%s' (%s); falling "
+                    "back to a hash-based bag-of-words embedding for this batch.",
+                    self.embedding_model,
+                    exc,
+                )
         return [self._hash_embedding(text) for text in texts]
 
     def _hash_embedding(self, text: str) -> List[float]:
