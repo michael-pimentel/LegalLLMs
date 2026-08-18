@@ -47,16 +47,17 @@ def _extract_citations(text: str) -> tuple[str, list[str]]:
     return clean_text, ids
 
 
-def _validate_citations(ids: list[str], ingestor: ChromaIngestor) -> list[Citation]:
+def _validate_citations(ids: list[str], ingestor: ChromaIngestor, owner: str) -> list[Citation]:
     """Cross-check every cited chunk_id against ChromaDB; silently drop ids the
-    model hallucinated rather than surfacing a citation that doesn't exist."""
+    model hallucinated (or that belong to another owner) rather than surfacing
+    a citation that doesn't exist for this caller."""
     citations: list[Citation] = []
     seen: set[str] = set()
     for chunk_id in ids:
         if chunk_id in seen:
             continue
         seen.add(chunk_id)
-        chunk = ingestor.get_chunk(chunk_id)
+        chunk = ingestor.get_chunk(chunk_id, owner=owner)
         if chunk is None:
             continue
         citations.append(Citation(chunk_id=chunk_id, parent_section=chunk["metadata"].get("parent_section", "")))
@@ -71,6 +72,7 @@ class AgentLoop:
         provider: BaseLLMProvider,
         ingestor: ChromaIngestor,
         *,
+        owner: str,
         provider_name: str = "unknown",
         model_name: str = "unknown",
         max_iterations: int = MAX_TOOL_ITERATIONS,
@@ -78,14 +80,15 @@ class AgentLoop:
     ) -> None:
         self.provider = provider
         self.ingestor = ingestor
-        self.executor = ToolExecutor(ingestor)
+        self.owner = owner
+        self.executor = ToolExecutor(ingestor, owner)
         self.provider_name = provider_name
         self.model_name = model_name
         self.max_iterations = max_iterations
         self.logger = logger or AgentLogger()
 
     def ask(self, question: str, *, initial_top_k: int = 5) -> AgentResult:
-        retrieved = self.ingestor.query(question, top_k=initial_top_k)
+        retrieved = self.ingestor.query(question, owner=self.owner, top_k=initial_top_k)
         messages: list[dict[str, Any]] = [{"role": "user", "content": build_initial_message(question, retrieved)}]
         trace: list[ToolTraceEntry] = []
 
@@ -128,7 +131,7 @@ class AgentLoop:
         iterations: int,
     ) -> AgentResult:
         clean_text, raw_ids = _extract_citations(text)
-        citations = _validate_citations(raw_ids, self.ingestor)
+        citations = _validate_citations(raw_ids, self.ingestor, self.owner)
         self.logger.log_final(
             provider=self.provider_name,
             model=self.model_name,

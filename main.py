@@ -23,17 +23,22 @@ def main() -> None:
     load_dotenv()
     args = parse_args()
 
+    # The web server scopes every document to the authenticated user who
+    # uploaded it; the CLI has no login flow, so it just uses one constant
+    # owner for its whole local library.
+    cli_owner = os.getenv("CLI_OWNER", "local-cli")
+
     data_folder = Path(os.getenv("DATA_FOLDER", "./data"))
     ingest_dir = Path(os.getenv("INGEST_DIR", data_folder))
     ingestor = ChromaIngestor(persist_dir=os.getenv("CHROMA_PERSIST_DIR", "./chroma_db"))
-    count = ingestor.ingest_folder(ingest_dir)
+    count = ingestor.ingest_folder(ingest_dir, owner=cli_owner)
     print(f"Indexed {count} chunks from {ingest_dir}")
 
     provider = create_provider()
     provider_name = os.getenv("MODEL_PROVIDER", "anthropic").lower()
     model_name = getattr(provider, "model", "unknown")
     logger = AgentLogger(verbose=args.verbose)
-    agent = AgentLoop(provider, ingestor, provider_name=provider_name, model_name=model_name, logger=logger)
+    agent = AgentLoop(provider, ingestor, owner=cli_owner, provider_name=provider_name, model_name=model_name, logger=logger)
 
     while True:
         question = input("\nAsk a question (or quit): ").strip()
@@ -41,7 +46,7 @@ def main() -> None:
             break
 
         if args.show_chunks:
-            for item in ingestor.query(question):
+            for item in ingestor.query(question, owner=cli_owner):
                 metadata = item["metadata"]
                 print("-" * 80)
                 print(f"[{item['chunk_id']}] {item['text']}")
