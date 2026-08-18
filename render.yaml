@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: legalllms-web-assistant
+    runtime: docker
+    # The free plan has no persistent disk, so uploaded documents, the vector
+    # index, and pilot user accounts would all be wiped on every deploy. A
+    # pilot needs that data to survive, so this runs on the cheapest paid
+    # plan with a disk attached instead.
+    plan: starter
+    region: oregon
+    healthCheckPath: /api/health
+    disk:
+      name: legalllms-data
+      mountPath: /app/data
+      sizeGB: 1
+    envVars:
+      - key: MODEL_PROVIDER
+        value: groq
+      - key: GROQ_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: DATA_FOLDER
+        value: /app/data/uploads
+      - key: CHROMA_PERSIST_DIR
+        value: /app/data/chroma_db
+      - key: AUTH_DB_PATH
+        value: /app/data/auth.db
