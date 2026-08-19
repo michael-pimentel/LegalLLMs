@@ -1,0 +1,40 @@
+Service and Support Agreement
+
+Section 1 Definitions
+"Confidential Information" means any non-public technical, business, or financial information disclosed by either party. "Effective Date" means the date both parties sign this agreement.
+
+Section 2 Term and Renewal
+This agreement begins on the Effective Date and continues for an initial term of one year. It renews automatically for successive one-year terms unless either party provides written notice of non-renewal at least 60 days before the end of the then-current term.
+
+Section 3 Payment Terms
+The customer shall pay all invoices within 30 days of the invoice date. Late payments accrue interest at 1.5 percent per month.
+
+Section 4 Support Services
+The provider shall offer email support during business hours and shall respond to critical incidents within four hours.
+
+Section 5 Confidentiality
+Each party shall protect the other's Confidential Information using the same degree of care it uses for its own confidential information, and shall not disclose it to third parties without prior written consent.
+
+Section 6 Indemnification
+Each party shall indemnify and hold harmless the other party from third-party claims arising out of its own gross negligence or willful misconduct in performing this agreement.
+
+Section 7 Limitation of Liability
+Neither party's total liability under this agreement shall exceed the total fees paid in the twelve months preceding the claim, except for breaches of the confidentiality obligations described above.
+
+Section 8 Governing Law
+This agreement is governed by the laws of the State of California, without regard to its conflict of law principles.
+
+Section 9 Dispute Resolution
+Any dispute arising under this agreement that is not resolved informally within 30 days shall be submitted to binding arbitration administered in San Francisco, California, in accordance with the rules of the American Arbitration Association.
+
+Section 10 Termination
+Either party may terminate this agreement for cause upon written notice if the other party materially breaches this agreement and fails to cure the breach within 15 days.
+
+Section 11 Force Majeure
+Neither party is liable for delay or failure to perform caused by events beyond its reasonable control, including natural disasters, labor disputes, or governmental action.
+
+Section 12 Assignment
+Neither party may assign this agreement without the prior written consent of the other party, except to a successor in a merger or acquisition.
+
+Section 13 Notices
+All notices under this agreement must be delivered in writing to the address on file and are deemed received three business days after mailing.

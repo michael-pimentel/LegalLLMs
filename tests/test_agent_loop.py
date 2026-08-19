@@ -25,13 +25,13 @@ class ScriptedProvider(BaseLLMProvider):
 class FakeIngestor:
     """No-op retrieval store: enough surface for AgentLoop + its ToolExecutor."""
 
-    def query(self, question: str, top_k: int = 5) -> list[dict]:
+    def query(self, question: str, owner: str, top_k: int = 5) -> list[dict]:
         return []
 
-    def get_chunk(self, chunk_id: str) -> dict | None:
+    def get_chunk(self, chunk_id: str, owner: str) -> dict | None:
         return None
 
-    def get_by_parent_section(self, parent_section: str) -> list[dict]:
+    def get_by_parent_section(self, parent_section: str, owner: str) -> list[dict]:
         return []
 
 
@@ -52,7 +52,7 @@ def test_loop_stops_at_max_iterations_and_returns_the_forced_answer(logger: Agen
     responses = [_tool_call_response() for _ in range(MAX_TOOL_ITERATIONS)]
     responses.append(LLMResponse(text="Best guess given limited info.\nCITATIONS:", tool_calls=[]))
     provider = ScriptedProvider(responses)
-    loop = AgentLoop(provider, FakeIngestor(), logger=logger)
+    loop = AgentLoop(provider, FakeIngestor(), owner="test-user", logger=logger)
 
     result = loop.ask("What is the renewal notice period?")
 
@@ -68,7 +68,7 @@ def test_loop_stops_at_max_iterations_and_returns_the_forced_answer(logger: Agen
 def test_loop_returns_direct_answer_before_hitting_the_cap(logger: AgentLogger) -> None:
     responses = [LLMResponse(text="The notice period is 30 days.\nCITATIONS:", tool_calls=[])]
     provider = ScriptedProvider(responses)
-    loop = AgentLoop(provider, FakeIngestor(), logger=logger)
+    loop = AgentLoop(provider, FakeIngestor(), owner="test-user", logger=logger)
 
     result = loop.ask("What is the renewal notice period?")
 
