@@ -11,22 +11,35 @@ services:
     healthCheckPath: /api/health
     disk:
       name: legalllms-data
-      mountPath: /app/data
+      # NOT /app/data: the Docker image bakes the repo's data/ folder
+      # (including the bundled sample contract used by /api/sample-contract)
+      # into /app/data. A volume mounted at that same path would overlay and
+      # hide that image content the moment the disk attaches, since the disk
+      # starts empty. Mounting elsewhere keeps the sample file readable from
+      # the image while all mutable pilot state lives on the actual disk.
+      mountPath: /app/storage
       sizeGB: 1
     envVars:
       - key: MODEL_PROVIDER
         value: groq
+      - key: PUBLIC_PROVIDERS_ONLY
+        value: "true"
       - key: GROQ_API_KEY
         sync: false
       - key: OPENROUTER_API_KEY
         sync: false
       - key: GEMINI_API_KEY
         sync: false
+      - key: NVIDIA_API_KEY
+        sync: false
+      # Not used while PUBLIC_PROVIDERS_ONLY=true (chat_endpoint rejects
+      # non-free providers server-side), kept here as a one-click add if
+      # paid providers are re-enabled later.
       - key: ANTHROPIC_API_KEY
         sync: false
       - key: DATA_FOLDER
-        value: /app/data/uploads
+        value: /app/storage/uploads
       - key: CHROMA_PERSIST_DIR
-        value: /app/data/chroma_db
+        value: /app/storage/chroma_db
       - key: AUTH_DB_PATH
-        value: /app/data/auth.db
+        value: /app/storage/auth.db
