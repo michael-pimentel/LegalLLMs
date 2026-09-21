@@ -133,7 +133,11 @@ class ChromaIngestor:
                 hasher.update(chunk)
         return hasher.hexdigest()
 
-    def ingest_file(self, file_path: str | Path, owner: str, force: bool = False) -> int:
+    def ingest_file(self, file_path: str | Path, owner: str, force: bool = False, *, bundled: bool = False) -> int:
+        """`bundled=True` marks the chunks as the app's own bundled sample
+        contract (never set from user input). Routing uses it to decide whether
+        a question may be sent to free-tier providers: only when EVERY chunk the
+        owner has is bundled sample text."""
         path = Path(file_path)
         if not path.is_file():
             raise FileNotFoundError(f"File not found: {path}")
@@ -162,6 +166,7 @@ class ChromaIngestor:
                 "parent_section": c.parent_section or "",
                 "section_path": c.section_path or "",
                 "owner": owner,
+                "bundled": bool(bundled),
             }
             for c in chunks
         ]
@@ -194,6 +199,14 @@ class ChromaIngestor:
             counts[src] = counts.get(src, 0) + 1
         return [{"source": src, "chunk_count": count} for src, count in counts.items()]
 
+
+    def owner_summary(self, owner: str) -> tuple[int, int]:
+        """(total chunks, chunks that are the bundled sample) for this owner.
+        Chunks written before the `bundled` flag existed count as NOT bundled,
+        so the default is always the stricter routing class."""
+        result = self.collection.get(where={"owner": owner}, include=["metadatas"])
+        metas = result.get("metadatas") or []
+        return len(metas), sum(1 for m in metas if m.get("bundled") is True)
 
     def query(self, question: str, owner: str, top_k: int = 5, rrf_k: int = 10) -> List[dict]:
         """Hybrid retrieval: cast a wide vector-similarity net, then re-rank the
