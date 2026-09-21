@@ -5,11 +5,16 @@ import secrets
 import sqlite3
 import uuid
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import bcrypt
 from fastapi import Header, HTTPException, status
+
+# How long a bearer token stays valid after it's issued. Checked lazily on
+# read (delete-on-read) rather than via a background sweep — no cron job
+# needed for pilot scale.
+SESSION_TTL_DAYS = int(os.getenv("SESSION_TTL_DAYS", "30"))
 
 
 class AuthError(Exception):
@@ -114,8 +119,26 @@ def _create_session(conn: sqlite3.Connection, user_id: str) -> str:
 
 def get_user_id_for_token(token: str) -> str | None:
     with closing(_connect()) as conn:
-        row = conn.execute("SELECT user_id FROM sessions WHERE token = ?", (token,)).fetchone()
-        return row[0] if row else None
+        row = conn.execute(
+            "SELECT user_id, created_at FROM sessions WHERE token = ?", (token,)
+        ).fetchone()
+        if row is None:
+            return None
+
+        user_id, created_at = row
+        created = datetime.fromisoformat(created_at)
+        if datetime.now(timezone.utc) - created > timedelta(days=SESSION_TTL_DAYS):
+            conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            conn.commit()
+            return None
+
+        return user_id
+
+
+def delete_session(token: str) -> None:
+    with closing(_connect()) as conn:
+        conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+        conn.commit()
 
 
 def get_current_user(authorization: str | None = Header(None)) -> str:

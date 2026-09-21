@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from fastapi import HTTPException
 
@@ -84,3 +87,34 @@ def test_get_current_user_accepts_a_valid_token() -> None:
     resolved = auth.get_current_user(authorization=f"Bearer {token}")
 
     assert resolved == user_id
+
+
+def test_session_older_than_ttl_is_rejected_and_deleted() -> None:
+    user_id, token = auth.create_user("alice@example.com", "hunter22")
+
+    expired_created_at = (datetime.now(timezone.utc) - timedelta(days=auth.SESSION_TTL_DAYS + 1)).isoformat()
+    with closing(auth._connect()) as conn:
+        conn.execute("UPDATE sessions SET created_at = ? WHERE token = ?", (expired_created_at, token))
+        conn.commit()
+
+    assert auth.get_user_id_for_token(token) is None
+
+    # Delete-on-read: an expired session's row is removed, not just ignored.
+    with closing(auth._connect()) as conn:
+        row = conn.execute("SELECT 1 FROM sessions WHERE token = ?", (token,)).fetchone()
+    assert row is None
+
+
+def test_session_within_ttl_is_still_accepted() -> None:
+    user_id, token = auth.create_user("bob@example.com", "hunter22")
+
+    assert auth.get_user_id_for_token(token) == user_id
+
+
+def test_delete_session_invalidates_the_token() -> None:
+    user_id, token = auth.create_user("carol@example.com", "hunter22")
+    assert auth.get_user_id_for_token(token) == user_id
+
+    auth.delete_session(token)
+
+    assert auth.get_user_id_for_token(token) is None
