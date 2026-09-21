@@ -1,27 +1,32 @@
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from pathlib import Path
 
 # server.py reads DATA_FOLDER/CHROMA_PERSIST_DIR/AUTH_DB_PATH once, at import
-# time, to build its module-level `ingestor`/`DATA_DIR` globals — so these
-# must point at a throwaway directory *before* `import server` runs, rather
+# time, to build its module-level `ingestor`/`DATA_DIR`/`usage_limiter` globals — so
+# these must point at a throwaway directory *before* `import server` runs, rather
 # than via a per-test monkeypatch fixture. load_dotenv() (also called at
 # server.py import time) never overrides variables already present in
 # os.environ, so setting these first also keeps the real local .env's values
-# from leaking into the test process.
+# from leaking into the test process (and its provider keys out of it).
 _TEST_DIR = Path(tempfile.mkdtemp(prefix="legalllms_server_test_"))
 os.environ["DATA_FOLDER"] = str(_TEST_DIR / "data")
 os.environ["CHROMA_PERSIST_DIR"] = str(_TEST_DIR / "chroma_db")
 os.environ["AUTH_DB_PATH"] = str(_TEST_DIR / "auth.db")
-os.environ["PUBLIC_PROVIDERS_ONLY"] = "true"
+os.environ["AGENT_LOG_PATH"] = str(_TEST_DIR / "agent_trace.jsonl")
 
 import pytest
 from fastapi.testclient import TestClient
 
 import auth
 import server
+from providers.base import LLMResponse, Usage
+from providers.resilient import ProviderRouter, RetryConfig
+from tests._stubs import answer, busy, failure, make_registry, make_stubs
+from usage import UsageLimiter
 
 # auth.py only runs init_db() once, at its own first import anywhere in the
 # test session — which may have already happened (with a different
@@ -30,17 +35,33 @@ import server
 # actually exist in the tmp DB file these tests point at.
 auth.init_db()
 
+LOG_PATH = Path(os.environ["AGENT_LOG_PATH"])
+SECRET_QUESTION = "Does the Acme Falcon NDA let us terminate early?"
+
 
 @pytest.fixture(autouse=True)
 def _isolated_server_state(monkeypatch):
-    """Every test starts with a clean rate-limit/quota state and a fast,
-    network-free embedder (mirrors the pattern already used in
-    tests/test_embed_store.py's owner-isolation test)."""
+    """Every test starts with clean rate-limit state, a fast network-free embedder,
+    stub providers (never the network), and a fresh generous usage limiter."""
     server._auth_attempts.clear()
-    server._chat_counts.clear()
     monkeypatch.setattr(
         server.ingestor, "_embed_texts", lambda texts: [server.ingestor._hash_embedding(t) for t in texts]
     )
+    _install(monkeypatch, make_stubs())
+    LOG_PATH.unlink(missing_ok=True)
+
+
+def _install(monkeypatch, stubs, *, limiter=None, retry=None):
+    """Point the server at a stub-backed registry/router (and optionally a limiter)."""
+    registry = make_registry(stubs)
+    monkeypatch.setattr(server, "registry", registry)
+    monkeypatch.setattr(server, "routing_config", registry.config)
+    monkeypatch.setattr(server, "router", ProviderRouter(registry, retry or RetryConfig(max_retries=1, backoff_base_seconds=0.0, backoff_max_seconds=0.0)))
+    monkeypatch.setattr(
+        server, "usage_limiter",
+        limiter or UsageLimiter(10**9, 10**6, db_path=_TEST_DIR / "auth.db"),
+    )
+    return registry
 
 
 @pytest.fixture
@@ -54,6 +75,33 @@ def _signup(client: TestClient, email: str, password: str = "hunter22") -> str:
     return res.json()["token"]
 
 
+def _auth(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _user_with_sample(client: TestClient, email: str) -> str:
+    token = _signup(client, email)
+    assert client.post("/api/sample-contract", headers=_auth(token)).status_code == 200
+    return token
+
+
+def _user_with_upload(client: TestClient, email: str, text: str = "Section 1 Term\nThe term is one year.\nSection 2 Fees\nFees are due in 30 days.") -> str:
+    token = _signup(client, email)
+    res = client.post("/api/upload", headers=_auth(token), files={"file": ("my_contract.txt", text.encode(), "text/plain")})
+    assert res.status_code == 200, res.text
+    return token
+
+
+def _chat(client: TestClient, token: str, question: str = "What is the term?", **extra):
+    return client.post("/api/chat", headers=_auth(token), json={"question": question, **extra})
+
+
+def _log_records() -> list[dict]:
+    return [json.loads(line) for line in LOG_PATH.read_text().splitlines()] if LOG_PATH.exists() else []
+
+
+# --- accounts, auth limits (unchanged) ---------------------------------------------------
+
 def test_signup_login_logout_flow(client: TestClient) -> None:
     _signup(client, "flow@example.com")
 
@@ -61,14 +109,14 @@ def test_signup_login_logout_flow(client: TestClient) -> None:
     assert res.status_code == 200
     token = res.json()["token"]
 
-    res = client.get("/api/documents", headers={"Authorization": f"Bearer {token}"})
+    res = client.get("/api/documents", headers=_auth(token))
     assert res.status_code == 200
 
-    res = client.post("/api/logout", headers={"Authorization": f"Bearer {token}"})
+    res = client.post("/api/logout", headers=_auth(token))
     assert res.status_code == 200
 
     # The token was deleted server-side by /api/logout, so it's now invalid.
-    res = client.get("/api/documents", headers={"Authorization": f"Bearer {token}"})
+    res = client.get("/api/documents", headers=_auth(token))
     assert res.status_code == 401
 
 
@@ -99,42 +147,550 @@ def test_signup_rate_limit_blocks_after_threshold(client: TestClient, monkeypatc
     assert res.status_code == 429
 
 
-def test_public_providers_only_hides_paid_and_local_only_providers(client: TestClient) -> None:
-    res = client.get("/api/providers")
-    assert res.status_code == 200
-    provider_ids = {p["id"] for p in res.json()["providers"]}
-    assert "anthropic" not in provider_ids
-    assert "ollama" not in provider_ids
-    assert "groq" in provider_ids
-
-
-def test_chat_rejects_a_non_free_provider_when_gated(client: TestClient) -> None:
-    token = _signup(client, "gated@example.com")
-
-    res = client.post(
-        "/api/chat",
-        json={"question": "What is the payment term?", "provider": "anthropic"},
-        headers={"Authorization": f"Bearer {token}"},
-    )
-
-    assert res.status_code == 400
-    assert "public pilot" in res.json()["detail"]
-
-
 def test_sample_contract_ingests_into_the_caller_owner_only(client: TestClient) -> None:
     alice_token = _signup(client, "alice-sample@example.com")
     bob_token = _signup(client, "bob-sample@example.com")
 
-    res = client.post("/api/sample-contract", headers={"Authorization": f"Bearer {alice_token}"})
+    res = client.post("/api/sample-contract", headers=_auth(alice_token))
     assert res.status_code == 200, res.text
     data = res.json()
     assert data["filename"] == "service_agreement.txt"
     assert data["indexed_chunks"] > 0
 
-    alice_docs = client.get("/api/documents", headers={"Authorization": f"Bearer {alice_token}"}).json()
+    alice_docs = client.get("/api/documents", headers=_auth(alice_token)).json()
     assert any(d["source"] == "service_agreement.txt" for d in alice_docs["documents"])
 
     # Fully opt-in and owner-scoped: Bob doesn't get Alice's sample contract
     # just because she loaded it.
-    bob_docs = client.get("/api/documents", headers={"Authorization": f"Bearer {bob_token}"}).json()
+    bob_docs = client.get("/api/documents", headers=_auth(bob_token)).json()
     assert bob_docs["documents"] == []
+
+
+# --- empty index -----------------------------------------------------------------------------
+
+def test_no_indexed_documents_says_upload_first_without_calling_a_model_or_spending_budget(client, monkeypatch) -> None:
+    stubs = make_stubs()
+    limiter = UsageLimiter(1000, 10.0, db_path=_TEST_DIR / "auth.db")
+    _install(monkeypatch, stubs, limiter=limiter)
+    token = _signup(client, "empty-index@example.com")
+
+    res = _chat(client, token)
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["code"] == "no_documents"
+    assert "upload a contract first" in body["answer"].lower()
+    assert body["provider"] == "" and body["citations"] == [] and body["iterations"] == 0
+    assert all(not stub.calls for stub in stubs.values())  # no model was called
+    user_id = client.post("/api/login", json={"email": "empty-index@example.com", "password": "hunter22"}).json()["user_id"]
+    assert limiter.snapshot(user_id)["user_tokens_used"] == 0  # no usage recorded...
+    assert not _log_records() or all(r["event"] != "request" for r in _log_records())  # ...and no request logged
+
+
+# --- routing: the policy, end to end -------------------------------------------------------------
+
+def test_a_user_with_only_the_sample_is_served_by_a_free_provider(client, monkeypatch) -> None:
+    stubs = make_stubs()
+    _install(monkeypatch, stubs)
+    token = _user_with_sample(client, "sample-only@example.com")
+
+    res = _chat(client, token)
+
+    assert res.status_code == 200, res.text
+    assert res.json()["provider"] == "groq"
+    assert stubs["groq"].calls and not stubs["anthropic"].calls and not stubs["openai"].calls
+
+
+def _disable_free(stubs, *names):
+    for name in names:
+        stubs[name].served = set()  # model "retired": startup validation disables the provider
+
+
+def test_the_sample_is_unavailable_when_every_free_provider_is_unusable_and_never_uses_paid(client, monkeypatch) -> None:
+    stubs = make_stubs()
+    _disable_free(stubs, "groq", "nvidia", "cerebras")
+    _install(monkeypatch, stubs)
+    token = _user_with_sample(client, "sample-down@example.com")
+
+    res = _chat(client, token)
+
+    assert res.status_code == 503
+    assert res.json()["code"] == "sample_unavailable"
+    assert res.json()["detail"] == "The sample contract is temporarily unavailable. Please try again later."
+    assert all(not stub.calls for stub in stubs.values())  # in particular: the healthy PAID providers were not used
+
+
+def test_the_sample_is_unavailable_when_all_three_free_providers_fail_at_request_time(client, monkeypatch) -> None:
+    stubs = make_stubs(groq=[busy()] * 9, nvidia=[busy(429)] * 9, cerebras=[busy(500)] * 9)
+    _install(monkeypatch, stubs)
+    token = _user_with_sample(client, "sample-flaky@example.com")
+
+    res = _chat(client, token)
+
+    assert res.status_code == 503 and res.json()["code"] == "sample_unavailable"
+    assert not stubs["anthropic"].calls and not stubs["openai"].calls
+    assert len(stubs["cerebras"].calls) == 2  # the whole chain was tried (1 retry each)
+
+
+def test_the_sample_fails_over_groq_to_nvidia_to_cerebras(client, monkeypatch) -> None:
+    stubs = make_stubs(groq=[busy()] * 9, nvidia=[busy()] * 9)
+    _install(monkeypatch, stubs)
+    token = _user_with_sample(client, "sample-chain@example.com")
+
+    res = _chat(client, token)
+
+    assert res.status_code == 200 and res.json()["provider"] == "cerebras"
+    assert not stubs["anthropic"].calls and not stubs["openai"].calls
+    assert _log_records()[-1]["failover"] is True
+
+
+def test_upload_questions_are_still_paid_only_when_the_sample_chain_is_down(client, monkeypatch) -> None:
+    stubs = make_stubs()
+    _disable_free(stubs, "groq", "nvidia", "cerebras")
+    _install(monkeypatch, stubs)
+    token = _user_with_upload(client, "uploads-fine@example.com")
+
+    res = _chat(client, token)
+
+    assert res.status_code == 200 and res.json()["provider"] == "anthropic"
+
+
+def test_a_user_with_an_uploaded_document_is_served_only_by_paid_providers(client, monkeypatch) -> None:
+    stubs = make_stubs()
+    _install(monkeypatch, stubs)
+    token = _user_with_upload(client, "uploader@example.com")
+
+    res = _chat(client, token)
+
+    assert res.status_code == 200, res.text
+    assert res.json()["provider"] == "anthropic" and res.json()["model"] == "claude-test"
+    assert stubs["anthropic"].calls
+    assert not stubs["groq"].calls and not stubs["nvidia"].calls
+
+
+def test_uploading_any_document_moves_a_sample_user_off_the_free_tier(client, monkeypatch) -> None:
+    """Sample + a real upload = customer data in the index, so the request is USER class."""
+    stubs = make_stubs()
+    _install(monkeypatch, stubs)
+    token = _user_with_sample(client, "mixed@example.com")
+    client.post("/api/upload", headers=_auth(token), files={"file": ("nda.txt", b"Section 1 Secret\nConfidential terms.", "text/plain")})
+
+    res = _chat(client, token)
+
+    assert res.json()["provider"] == "anthropic"
+    assert not stubs["groq"].calls and not stubs["nvidia"].calls
+
+
+def test_a_user_file_named_like_the_sample_is_not_treated_as_the_sample(client, monkeypatch) -> None:
+    """The routing class comes from a server-set flag on the chunks, never from a filename."""
+    stubs = make_stubs()
+    _install(monkeypatch, stubs)
+    token = _signup(client, "spoofname@example.com")
+    client.post("/api/upload", headers=_auth(token), files={"file": ("service_agreement.txt", b"Section 1 Mine\nMy confidential deal.", "text/plain")})
+
+    res = _chat(client, token)
+
+    assert res.json()["provider"] == "anthropic"
+    assert not stubs["groq"].calls and not stubs["nvidia"].calls
+
+
+def test_the_client_cannot_pick_the_provider_or_model(client, monkeypatch) -> None:
+    stubs = make_stubs()
+    _install(monkeypatch, stubs)
+    token = _user_with_upload(client, "picker@example.com")
+
+    res = _chat(client, token, provider="groq", model="gpt-fake-9000")
+
+    assert res.status_code == 200
+    assert res.json()["provider"] == "anthropic" and res.json()["model"] == "claude-test"
+    assert not stubs["groq"].calls
+
+
+def test_uploaded_documents_are_never_sent_to_free_tiers_even_when_both_paid_providers_are_down(client, monkeypatch) -> None:
+    stubs = make_stubs(anthropic=[busy()] * 9, openai=[busy()] * 9)
+    _install(monkeypatch, stubs)
+    token = _user_with_upload(client, "outage@example.com")
+
+    res = _chat(client, token)
+
+    assert res.status_code == 503 and res.json()["code"] == "busy"
+    assert not stubs["groq"].calls and not stubs["nvidia"].calls and not stubs["cerebras"].calls  # the whole point
+
+
+def test_the_paid_fallback_takes_over_when_the_primary_fails(client, monkeypatch) -> None:
+    stubs = make_stubs(anthropic=[busy()] * 9)
+    _install(monkeypatch, stubs)
+    token = _user_with_upload(client, "failover@example.com")
+
+    res = _chat(client, token)
+
+    assert res.status_code == 200 and res.json()["provider"] == "openai"
+    assert _log_records()[-1]["failover"] is True
+
+
+# --- user-visible failure modes -------------------------------------------------------------------
+
+def test_a_busy_provider_is_reported_as_busy_with_a_retry_hint(client, monkeypatch) -> None:
+    _install(monkeypatch, make_stubs(anthropic=[busy(429)] * 9, openai=[busy(503)] * 9))
+    token = _user_with_upload(client, "busy@example.com")
+
+    res = _chat(client, token)
+
+    assert res.status_code == 503
+    assert res.json()["code"] == "busy" and "try again" in res.json()["detail"].lower()
+    assert res.headers["Retry-After"] == "5"
+
+
+def test_a_real_failure_is_reported_as_an_error_not_busy(client, monkeypatch) -> None:
+    _install(monkeypatch, make_stubs(anthropic=[failure("bad_request", 400, "prompt too long")]))
+    token = _user_with_upload(client, "error@example.com")
+
+    res = _chat(client, token)
+
+    assert res.status_code == 500 and res.json()["code"] == "error"
+    assert "prompt too long" not in res.text  # upstream detail is logged, not shown to users
+
+
+def test_an_empty_answer_is_retried_transparently(client, monkeypatch) -> None:
+    stubs = make_stubs(anthropic=[LLMResponse("", usage=Usage(50, 0))])  # then the default answer
+    _install(monkeypatch, stubs)
+    token = _user_with_upload(client, "emptyretry@example.com")
+
+    res = _chat(client, token)
+
+    assert res.status_code == 200 and res.json()["answer"].startswith("The term")
+    assert len(stubs["anthropic"].calls) == 2
+
+
+def test_an_answer_that_stays_empty_is_an_error_not_a_blank_bubble(client, monkeypatch) -> None:
+    _install(monkeypatch, make_stubs(anthropic=[LLMResponse(""), LLMResponse("")]))
+    token = _user_with_upload(client, "emptyfail@example.com")
+
+    res = _chat(client, token)
+
+    assert res.status_code == 500 and res.json()["code"] == "error"
+
+
+def test_no_valid_provider_is_reported_as_unavailable(client, monkeypatch) -> None:
+    stubs = make_stubs()
+    stubs["anthropic"].served = set()
+    stubs["openai"].served = set()
+    _install(monkeypatch, stubs)
+    token = _user_with_upload(client, "unavailable@example.com")
+
+    res = _chat(client, token)
+
+    assert res.status_code == 503 and res.json()["code"] == "unavailable"
+    assert not stubs["groq"].calls
+
+
+def test_an_abstention_is_flagged_and_carries_no_citations(client, monkeypatch) -> None:
+    reply = LLMResponse("NOT IN CONTRACT\nNo non-compete clause.\nCITATIONS: whatever:1", usage=Usage(80, 15))
+    _install(monkeypatch, make_stubs(anthropic=[reply]))
+    token = _user_with_upload(client, "abstain@example.com")
+
+    body = _chat(client, token, "What is the non-compete period?").json()
+
+    assert body["abstained"] is True and body["citations"] == []
+    assert body["answer"] == "No non-compete clause."
+
+
+# --- cost controls -----------------------------------------------------------------------------------
+
+def test_a_user_over_their_daily_token_budget_gets_a_budget_message_not_a_model_call(client, monkeypatch) -> None:
+    stubs = make_stubs()
+    limiter = UsageLimiter(100, 1000.0, db_path=_TEST_DIR / "auth.db")
+    _install(monkeypatch, stubs, limiter=limiter)
+    token = _user_with_upload(client, "overbudget@example.com")
+
+    first = _chat(client, token)  # the stub answer uses 120 tokens, exceeding the 100 budget
+    assert first.status_code == 200
+    second = _chat(client, token)
+
+    assert second.status_code == 429 and second.json()["code"] == "daily_budget"
+    assert "usage limit" in second.json()["detail"]
+    assert len(stubs["anthropic"].calls) == 1  # the second question never reached a model
+
+
+def test_at_the_global_spend_cap_paid_requests_get_at_capacity(client, monkeypatch) -> None:
+    stubs = make_stubs()
+    limiter = UsageLimiter(10**9, 0.0, db_path=_TEST_DIR / "auth.db")  # cap already reached
+    _install(monkeypatch, stubs, limiter=limiter)
+    token = _user_with_upload(client, "capacity@example.com")
+
+    res = _chat(client, token)
+
+    assert res.status_code == 503 and res.json()["code"] == "at_capacity"
+    assert res.headers["Retry-After"] == "300"
+    assert all(not stub.calls for stub in stubs.values())
+
+
+def test_the_global_spend_cap_does_not_block_free_sample_questions(client, monkeypatch) -> None:
+    stubs = make_stubs()
+    limiter = UsageLimiter(10**9, 0.0, db_path=_TEST_DIR / "auth.db")
+    _install(monkeypatch, stubs, limiter=limiter)
+    token = _user_with_sample(client, "capacity-sample@example.com")
+
+    res = _chat(client, token)
+
+    assert res.status_code == 200 and res.json()["provider"] == "groq"
+
+
+def test_a_failed_request_does_not_burn_the_users_budget(client, monkeypatch) -> None:
+    limiter = UsageLimiter(1000, 1000.0, db_path=_TEST_DIR / "auth.db")
+    _install(monkeypatch, make_stubs(anthropic=[busy()] * 9, openai=[busy()] * 9), limiter=limiter)
+    token = _user_with_upload(client, "noburn@example.com")
+    user_id = client.post("/api/login", json={"email": "noburn@example.com", "password": "hunter22"}).json()["user_id"]
+
+    for _ in range(3):
+        assert _chat(client, token).status_code == 503
+
+    assert limiter.snapshot(user_id)["user_tokens_used"] == 0
+
+
+def test_successful_usage_is_recorded_in_the_database(client, monkeypatch) -> None:
+    limiter = UsageLimiter(10**9, 1000.0, db_path=_TEST_DIR / "auth.db")
+    _install(monkeypatch, make_stubs(), limiter=limiter)
+    token = _user_with_upload(client, "recorded@example.com")
+    user_id = client.post("/api/login", json={"email": "recorded@example.com", "password": "hunter22"}).json()["user_id"]
+
+    spend_before = limiter.snapshot(user_id)["global_spend_usd"]  # other tests share this DB and its daily total
+
+    _chat(client, token)
+
+    snap = limiter.snapshot(user_id)
+    assert snap["user_tokens_used"] == 120  # the default stub answer: 100 in + 20 out
+    assert snap["global_spend_usd"] - spend_before == pytest.approx(100 / 1e6 * 3 + 20 / 1e6 * 15)  # anthropic test prices
+
+
+# --- bounds ------------------------------------------------------------------------------------------
+
+def test_an_overlong_question_is_rejected_with_a_readable_message(client, monkeypatch) -> None:
+    stubs = make_stubs()
+    _install(monkeypatch, stubs)
+    token = _user_with_upload(client, "longq@example.com")
+
+    res = _chat(client, token, "x" * (server.MAX_QUESTION_CHARS + 1))
+
+    assert res.status_code == 422
+    assert res.json()["code"] == "invalid_request"
+    assert isinstance(res.json()["detail"], str) and "too long" in res.json()["detail"]  # not "[object Object]"
+    assert all(not stub.calls for stub in stubs.values())
+
+
+@pytest.mark.parametrize("top_k", [0, -1, 11, 10_000])
+def test_top_k_outside_the_allowed_range_is_rejected(client, monkeypatch, top_k: int) -> None:
+    _install(monkeypatch, make_stubs())
+    token = _user_with_upload(client, f"topk{top_k}@example.com")
+
+    res = _chat(client, token, top_k=top_k)
+
+    assert res.status_code == 422 and res.json()["code"] == "invalid_request"
+
+
+def test_the_maximum_allowed_question_and_top_k_are_accepted(client, monkeypatch) -> None:
+    _install(monkeypatch, make_stubs())
+    token = _user_with_upload(client, "maxok@example.com")
+
+    res = _chat(client, token, "q" * server.MAX_QUESTION_CHARS, top_k=server.MAX_TOP_K)
+
+    assert res.status_code == 200
+
+
+def test_an_empty_question_is_rejected_readably(client, monkeypatch) -> None:
+    _install(monkeypatch, make_stubs())
+    token = _user_with_upload(client, "emptyq@example.com")
+
+    res = _chat(client, token, "")
+
+    assert res.status_code == 422 and isinstance(res.json()["detail"], str)
+
+
+def test_a_model_that_hallucinates_a_tool_or_bad_arguments_does_not_500_the_request(client, monkeypatch) -> None:
+    from providers.base import ToolCall
+
+    bad_calls = LLMResponse("", [
+        ToolCall("t1", "delete_everything", {}),
+        ToolCall("t2", "search_again_with_different_query", {"query": "term", "top_k": "many"}),
+        ToolCall("t3", "fetch_parent_section", {"chunk_id": None}),
+    ], stop_reason="tool_use", usage=Usage(50, 10))
+    _install(monkeypatch, make_stubs(anthropic=[bad_calls]))
+    token = _user_with_upload(client, "badtool@example.com")
+
+    res = _chat(client, token)
+
+    assert res.status_code == 200, res.text
+    assert [t["tool_name"] for t in res.json()["tool_trace"]] == ["delete_everything", "search_again_with_different_query", "fetch_parent_section"]
+
+
+# --- logging ----------------------------------------------------------------------------------------
+
+def test_the_request_log_has_owner_provider_model_tokens_cost_and_latency_but_no_question(client, monkeypatch) -> None:
+    _install(monkeypatch, make_stubs())
+    token = _user_with_upload(client, "logged@example.com")
+    user_id = client.post("/api/login", json={"email": "logged@example.com", "password": "hunter22"}).json()["user_id"]
+
+    res = _chat(client, token, SECRET_QUESTION)
+
+    assert res.status_code == 200
+    raw = LOG_PATH.read_text()
+    assert "Acme" not in raw and "Falcon" not in raw and SECRET_QUESTION not in raw
+    record = [r for r in _log_records() if r["event"] == "request"][-1]
+    assert record["owner"] == user_id and record["status"] == "ok" and record["data_class"] == "user"
+    assert (record["provider"], record["model"]) == ("anthropic", "claude-test")
+    assert (record["input_tokens"], record["output_tokens"]) == (100, 20)
+    assert record["est_cost_usd"] == pytest.approx(100 / 1e6 * 3 + 20 / 1e6 * 15)
+    assert record["latency_ms"] >= 0 and record["provider_calls"] == 1 and record["failover"] is False
+
+
+def test_failed_requests_are_logged_with_their_outcome(client, monkeypatch) -> None:
+    _install(monkeypatch, make_stubs(anthropic=[busy()] * 9, openai=[busy()] * 9))
+    token = _user_with_upload(client, "logfail@example.com")
+
+    _chat(client, token)
+
+    record = [r for r in _log_records() if r["event"] == "request"][-1]
+    assert record["status"] == "busy" and record["provider_calls"] == 0
+
+
+# --- health -----------------------------------------------------------------------------------------
+
+def test_health_is_ok_when_everything_works(client) -> None:
+    res = client.get("/api/health")
+
+    assert res.status_code == 200
+    assert res.json()["status"] == "ok"
+    assert res.json()["checks"] == {"database": "ok", "chroma": "ok", "embedder": "ok", "provider": "ok"}
+
+
+def test_health_fails_when_no_paid_provider_has_a_verified_model(client, monkeypatch) -> None:
+    stubs = make_stubs()
+    stubs["anthropic"].served = set()
+    stubs["openai"].served = set()
+    _install(monkeypatch, stubs)
+
+    res = client.get("/api/health")
+
+    assert res.status_code == 503
+    assert res.json()["status"] == "unhealthy" and res.json()["checks"]["provider"] == "fail"
+    assert res.json()["checks"]["database"] == "ok"
+
+
+def test_health_stays_green_with_one_valid_paid_provider(client, monkeypatch) -> None:
+    stubs = make_stubs()
+    stubs["openai"].served = set()  # only the fallback is broken
+    _install(monkeypatch, stubs)
+
+    assert client.get("/api/health").status_code == 200
+
+
+def test_free_providers_alone_do_not_make_the_service_healthy(client, monkeypatch) -> None:
+    stubs = make_stubs()
+    stubs["anthropic"].served = set()
+    stubs["openai"].served = set()  # groq and nvidia are fine, but they can't serve uploads
+    _install(monkeypatch, stubs)
+
+    assert client.get("/api/health").status_code == 503
+
+
+def test_health_fails_when_the_embedder_is_not_loaded(client, monkeypatch) -> None:
+    monkeypatch.setattr(server.ingestor, "embedder", None)
+
+    res = client.get("/api/health")
+
+    assert res.status_code == 503 and res.json()["checks"]["embedder"] == "fail"
+
+
+def test_health_fails_when_chroma_is_broken(client, monkeypatch) -> None:
+    class BrokenCollection:
+        def count(self):
+            raise RuntimeError("chroma is down")
+
+    monkeypatch.setattr(server.ingestor, "collection", BrokenCollection())
+
+    res = client.get("/api/health")
+
+    assert res.status_code == 503 and res.json()["checks"]["chroma"] == "fail"
+
+
+def test_health_fails_when_the_database_is_unreachable(client, monkeypatch) -> None:
+    def broken():
+        raise RuntimeError("db is down")
+
+    monkeypatch.setattr(server.auth, "_connect", broken)
+
+    res = client.get("/api/health")
+
+    assert res.status_code == 503 and res.json()["checks"]["database"] == "fail"
+
+
+def test_health_does_not_leak_provider_names_models_or_keys(client) -> None:
+    text = client.get("/api/health").text
+
+    assert "claude" not in text and "anthropic" not in text and "k-anthropic" not in text
+
+
+def test_providers_endpoint_lists_only_the_paid_routes(client) -> None:
+    res = client.get("/api/providers")
+
+    assert res.status_code == 200
+    ids = {p["id"]: p["role"] for p in res.json()["providers"]}
+    assert ids == {"anthropic": "primary", "openai": "fallback"}
+    assert "groq" not in ids and "nvidia" not in ids
+
+
+# --- sample-only flag + the confidentiality notice ---------------------------------------------------
+
+def test_the_documents_endpoints_report_whether_the_user_is_sample_only(client) -> None:
+    token = _signup(client, "flag@example.com")
+    assert client.get("/api/documents", headers=_auth(token)).json()["sample_only"] is False  # nothing indexed
+
+    sample = client.post("/api/sample-contract", headers=_auth(token)).json()
+    assert sample["sample_only"] is True
+    assert client.get("/api/documents", headers=_auth(token)).json()["sample_only"] is True
+
+    upload = client.post("/api/upload", headers=_auth(token), files={"file": ("nda.txt", b"Section 1 Secret\nConfidential.", "text/plain")})
+    assert upload.json()["sample_only"] is False  # a real document is indexed now
+    assert client.get("/api/documents", headers=_auth(token)).json()["sample_only"] is False
+
+
+def test_a_user_file_named_like_the_sample_is_not_reported_as_sample_only(client) -> None:
+    token = _signup(client, "flag-spoof@example.com")
+
+    upload = client.post("/api/upload", headers=_auth(token), files={"file": ("service_agreement.txt", b"Section 1 Mine\nMy deal.", "text/plain")})
+
+    assert upload.json()["sample_only"] is False  # decided by the server-set flag, not the filename
+
+
+def test_the_sample_only_flag_matches_the_routing_class(client, monkeypatch) -> None:
+    """The notice ("free third-party providers") must show exactly when questions go to free providers."""
+    stubs = make_stubs()
+    _install(monkeypatch, stubs)
+    token = _user_with_sample(client, "flag-routing@example.com")
+    assert client.get("/api/documents", headers=_auth(token)).json()["sample_only"] is True
+    assert _chat(client, token).json()["provider"] == "groq"
+
+    client.post("/api/upload", headers=_auth(token), files={"file": ("nda.txt", b"Section 1 Secret\nConfidential.", "text/plain")})
+    assert client.get("/api/documents", headers=_auth(token)).json()["sample_only"] is False
+    assert _chat(client, token).json()["provider"] == "anthropic"
+
+
+STATIC = Path(server.__file__).parent / "static"
+
+
+def test_the_sample_notice_is_in_the_page_above_the_chat_input_and_hidden_by_default() -> None:
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+
+    start = html.index('id="sampleNotice"')
+    tag_start = html.rfind("<", 0, start)
+    tag = html[tag_start: html.index(">", start)]
+    assert "hidden" in tag  # not shown until the server says the user is sample-only
+    assert "free third-party AI providers" in html and "don't enter confidential information" in html
+    assert html.index('id="sampleNotice"') < html.index('id="chatForm"')  # above the input
+
+
+def test_the_frontend_drives_the_notice_from_the_servers_sample_only_flag() -> None:
+    js = (STATIC / "app.js").read_text(encoding="utf-8")
+
+    assert "sampleNotice.hidden = !sampleOnly" in js
+    assert js.count("setSampleNotice(data.sample_only)") == 2  # on load and after upload / sample load

@@ -118,8 +118,9 @@
         </button>
       </div>
 
-      <!-- Provider Selector -->
-      <div class="sidebar-section">
+      <!-- Provider selector: the server picks the provider now (routing policy), so
+           this is hidden. Kept in the DOM because app.js still reads the active model from it. -->
+      <div class="sidebar-section" hidden>
         <label class="section-label">LLM Provider</label>
         <select id="providerSelect" class="custom-select">
           <option value="">Loading providers…</option>
@@ -217,6 +218,10 @@
 
       <!-- Input Area -->
       <div class="input-container">
+        <!-- Shown only while the user has nothing but the bundled sample indexed (the same
+             rule that routes their questions to free third-party providers). app.js toggles it
+             from the `sample_only` flag the server returns. -->
+        <p class="sample-notice" id="sampleNotice" hidden>This demo uses free third-party AI providers &mdash; don't enter confidential information here.</p>
         <form class="input-form" id="chatForm">
           <textarea
             id="questionInput"

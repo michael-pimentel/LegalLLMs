@@ -1,43 +1,111 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import shutil
 import time
 from collections import defaultdict
-from datetime import date
+from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Lock
 from typing import Any, List, Optional
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import auth
 from agent import AgentLoop
 from agent.logging import AgentLogger
+from agent.loop import EmptyAnswerError
 from ingest.embed_store import ChromaIngestor
-from providers import create_provider, _OPENAI_COMPATIBLE_BACKENDS
+from providers import (
+    SPECS,
+    DataClass,
+    NoProviderAvailable,
+    PolicyViolation,
+    ProviderRegistry,
+    ProviderRouter,
+    ProviderUnavailable,
+    UsageMeter,
+    load_routing_config,
+)
+from usage import AtCapacity, BudgetExceeded, UsageLimiter
 
 load_dotenv()
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("legalllms")
 
-app = FastAPI(title="LegalLLMs Web Assistant", version="1.0.0")
+# --- Providers, routing policy and cost controls -------------------------------------
+#
+# User-uploaded documents may only go to the paid PRIMARY_PROVIDER /
+# FALLBACK_PROVIDER; Groq/NVIDIA may only see the bundled sample contract. The
+# policy lives in providers/registry.py and is re-asserted on every provider call.
+routing_config = load_routing_config()
+registry = ProviderRegistry(routing_config)
+router = ProviderRouter(registry)
+usage_limiter = UsageLimiter.from_env()
 
-# When true, only providers flagged is_free in _OPENAI_COMPATIBLE_BACKENDS are
-# selectable — used to keep a public pilot deployment from ever touching a
-# paid provider that has no cost-control guardrails (see AnthropicProvider).
-PUBLIC_PROVIDERS_ONLY = os.getenv("PUBLIC_PROVIDERS_ONLY", "false").strip().lower() in {"1", "true", "yes"}
+# Per-request ceiling: once one question has spent this many tokens across its
+# model calls, the agent stops searching and answers with what it has.
+REQUEST_TOKEN_CEILING = int(os.getenv("REQUEST_TOKEN_CEILING", "60000"))
 
 
-def _free_provider_ids() -> set[str]:
-    return {key for key, cfg in _OPENAI_COMPATIBLE_BACKENDS.items() if cfg.get("is_free")}
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Verify each configured model is actually served, loudly disabling any that
+    # isn't (blocking network calls, so off the event loop). Then keep re-checking
+    # in the background: models get retired while the app is running.
+    await asyncio.to_thread(registry.validate_all)
+    registry.start_background_revalidation()
+    yield
+    registry.stop_background_revalidation()
+
+
+app = FastAPI(title="LegalLLMs Web Assistant", version="1.0.0", lifespan=lifespan)
+
+
+class ApiError(Exception):
+    """A user-facing failure with a machine-readable `code`, so the UI can tell
+    "busy, retry" from "error" from "you're out of budget"."""
+
+    def __init__(self, status_code: int, code: str, message: str, retry_after: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+        self.retry_after = retry_after
+
+
+@app.exception_handler(ApiError)
+async def _api_error_handler(_request: Request, exc: ApiError) -> JSONResponse:
+    headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.message, "code": exc.code}, headers=headers)
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    # The default body is a list of dicts, which the UI would render as "[object Object]".
+    message = "That request wasn't valid."
+    for error in exc.errors():
+        location = error.get("loc", ())
+        if "question" in location and error.get("type") == "string_too_long":
+            message = f"Your question is too long (the limit is {MAX_QUESTION_CHARS} characters)."
+            break
+        if "question" in location:
+            message = "Please type a question."
+            break
+        if "top_k" in location:
+            message = f"top_k must be between 1 and {MAX_TOP_K}."
+            break
+    return JSONResponse(status_code=422, content={"detail": message, "code": "invalid_request"})
+
 
 # The frontend is served same-origin from this app, so CORS isn't needed for it.
 # Only set ALLOWED_ORIGINS if a separate dev frontend origin needs access.
@@ -54,25 +122,6 @@ DATA_DIR = Path(os.getenv("DATA_FOLDER", "./data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 ingestor = ChromaIngestor(persist_dir=os.getenv("CHROMA_PERSIST_DIR", "./chroma_db"))
-
-# Per-(owner, day) chat quota to protect the shared (often free-tier) LLM budget
-# from one runaway or leaked-token user. Resets on process restart, which is
-# acceptable for pilot scope.
-DAILY_CHAT_LIMIT = int(os.getenv("DAILY_CHAT_LIMIT", "50"))
-_chat_counts: dict[tuple[str, str], int] = defaultdict(int)
-_chat_counts_lock = Lock()
-
-
-def _check_and_increment_quota(owner: str) -> None:
-    key = (owner, date.today().isoformat())
-    with _chat_counts_lock:
-        if _chat_counts[key] >= DAILY_CHAT_LIMIT:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Daily question limit reached. Please try again tomorrow.",
-            )
-        _chat_counts[key] += 1
-
 
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "20"))
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
@@ -117,11 +166,15 @@ class AuthResponse(BaseModel):
     token: str
 
 
+MAX_QUESTION_CHARS = int(os.getenv("MAX_QUESTION_CHARS", "2000"))
+MAX_TOP_K = int(os.getenv("MAX_TOP_K", "10"))
+
+
 class ChatRequest(BaseModel):
-    question: str = Field(..., min_length=1, description="Question about contracts")
-    provider: Optional[str] = Field(None, description="LLM provider name")
-    model: Optional[str] = Field(None, description="Model identifier override")
-    top_k: int = Field(5, ge=1, le=20, description="Number of initial chunks to retrieve")
+    # Provider and model are chosen by the server (routing policy), never by the
+    # client: any `provider`/`model` a client still sends is ignored.
+    question: str = Field(..., min_length=1, max_length=MAX_QUESTION_CHARS, description="Question about contracts")
+    top_k: int = Field(5, ge=1, le=MAX_TOP_K, description="Number of initial chunks to retrieve")
 
 
 class CitationItem(BaseModel):
@@ -145,11 +198,45 @@ class ChatResponse(BaseModel):
     tool_trace: List[ToolTraceItem]
     provider: str
     model: str
+    abstained: bool = False
+    code: Optional[str] = None
+
+
+def _check(name: str, probe) -> str:
+    try:
+        return "ok" if probe() else "fail"
+    except Exception:  # noqa: BLE001 - any failure of a dependency means "unhealthy"
+        logger.warning("health check failed: %s", name, exc_info=True)
+        return "fail"
+
+
+def _check_db() -> bool:
+    from contextlib import closing
+
+    with closing(auth._connect()) as conn:
+        conn.execute("SELECT 1 FROM users LIMIT 1").fetchall()
+        conn.execute("SELECT 1 FROM sessions LIMIT 1").fetchall()
+    usage_limiter.check_db()
+    return True
 
 
 @app.get("/api/health")
-def health_check() -> dict[str, str]:
-    return {"status": "ok", "service": "LegalLLMs Assistant API"}
+def health_check() -> JSONResponse:
+    """200 only when the app can actually answer questions: the database and
+    Chroma respond, the embedding model is loaded, and at least one paid
+    provider's configured model was verified as served. Otherwise 503 - so the
+    platform stops routing to a container that can only return errors."""
+    checks = {
+        "database": _check("database", _check_db),
+        "chroma": _check("chroma", lambda: ingestor.collection.count() >= 0),
+        "embedder": _check("embedder", lambda: ingestor.embedder is not None),
+        "provider": _check("provider", lambda: registry.valid_paid_count() >= 1),
+    }
+    healthy = all(v == "ok" for v in checks.values())
+    return JSONResponse(
+        status_code=status.HTTP_200_OK if healthy else status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"status": "ok" if healthy else "unhealthy", "service": "LegalLLMs Assistant API", "checks": checks},
+    )
 
 
 @app.post("/api/signup", response_model=AuthResponse)
@@ -183,48 +270,41 @@ def logout(authorization: str | None = Header(None)) -> dict[str, str]:
 
 @app.get("/api/providers")
 def list_providers() -> dict[str, Any]:
-    current_default = os.getenv("MODEL_PROVIDER", "groq").lower()
+    """The providers that serve uploaded documents (primary, then fallback). The
+    server picks between them; this is informational, not a selector."""
     providers = []
-
-    # Free and Online APIs
-    for key, cfg in _OPENAI_COMPATIBLE_BACKENDS.items():
-        if PUBLIC_PROVIDERS_ONLY and not cfg.get("is_free"):
+    for role, pid in (("primary", routing_config.primary), ("fallback", routing_config.fallback)):
+        if not pid:
             continue
+        spec = SPECS[pid]
+        state = registry.status(pid).state
         providers.append({
-            "id": key,
-            "name": cfg.get("label", key.title()),
-            "configured": bool(os.getenv(cfg["api_key_env"])),
-            "default_model": os.getenv(cfg["model_env"], cfg["default_model"]),
-            "is_free": cfg.get("is_free", False),
-        })
-
-    if not PUBLIC_PROVIDERS_ONLY:
-        # Anthropic (paid, no cost-control guardrails yet — gated off publicly)
-        providers.append({
-            "id": "anthropic",
-            "name": "Anthropic Claude (Paid API)",
-            "configured": bool(os.getenv("ANTHROPIC_API_KEY")),
-            "default_model": os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-6"),
+            "id": pid,
+            "name": spec.label,
+            "role": role,
+            "configured": state != "disabled",
+            "default_model": os.getenv(f"{pid.upper()}_MODEL", ""),
             "is_free": False,
         })
+    return {"current_default": routing_config.primary or "", "providers": providers}
 
-        # Local Ollama (offline dev fallback only — would just error out on a
-        # hosted deployment with no local Ollama daemon)
-        providers.append({
-            "id": "ollama",
-            "name": "Local Ollama (Offline Dev)",
-            "configured": True,
-            "default_model": os.getenv("OLLAMA_MODEL", "llama3.2"),
-            "is_free": True,
-        })
 
-    return {"current_default": current_default, "providers": providers}
+def _is_sample_only(owner: str) -> bool:
+    """True when everything this user has indexed is the bundled sample. This is the
+    same rule that routes their questions to the free-tier providers, so the UI's
+    "don't enter confidential information" notice is shown exactly when it applies."""
+    total_chunks, bundled_chunks = ingestor.owner_summary(owner)
+    return total_chunks > 0 and bundled_chunks == total_chunks
 
 
 @app.get("/api/documents")
 def list_documents(owner: str = Depends(auth.get_current_user)) -> dict[str, Any]:
     docs = ingestor.list_indexed_documents(owner)
-    return {"documents": docs, "total_chunks": sum(d["chunk_count"] for d in docs)}
+    return {
+        "documents": docs,
+        "total_chunks": sum(d["chunk_count"] for d in docs),
+        "sample_only": _is_sample_only(owner),
+    }
 
 
 @app.get("/api/documents/{filename}")
@@ -311,6 +391,7 @@ def upload_document(file: UploadFile = File(...), owner: str = Depends(auth.get_
         "filename": file.filename,
         "indexed_chunks": chunks_count,
         "documents": ingestor.list_indexed_documents(owner),
+        "sample_only": _is_sample_only(owner),
     }
 
 
@@ -328,7 +409,7 @@ def ingest_sample_contract(owner: str = Depends(auth.get_current_user)) -> dict[
     shutil.copyfile(SAMPLE_CONTRACT_PATH, dest_path)
 
     try:
-        chunks_count = ingestor.ingest_file(dest_path, owner=owner, force=True)
+        chunks_count = ingestor.ingest_file(dest_path, owner=owner, force=True, bundled=True)
     except Exception:
         logger.exception("Failed to ingest sample contract owner=%s", owner)
         raise HTTPException(status_code=500, detail="Failed to load the sample contract. Please try again.")
@@ -337,48 +418,113 @@ def ingest_sample_contract(owner: str = Depends(auth.get_current_user)) -> dict[
         "filename": SAMPLE_CONTRACT_PATH.name,
         "indexed_chunks": chunks_count,
         "documents": ingestor.list_indexed_documents(owner),
+        "sample_only": _is_sample_only(owner),
     }
+
+
+SAMPLE_UNAVAILABLE_MESSAGE = "The sample contract is temporarily unavailable. Please try again later."
+
+NO_DOCUMENTS_MESSAGE = (
+    "You haven't uploaded a contract yet. Upload a contract first (or try the sample contract), "
+    "then ask your question."
+)
 
 
 @app.post("/api/chat", response_model=ChatResponse)
 def chat_endpoint(req: ChatRequest, owner: str = Depends(auth.get_current_user)) -> ChatResponse:
-    provider_name = (req.provider or os.getenv("MODEL_PROVIDER") or "anthropic").lower()
+    started = time.monotonic()
 
-    if PUBLIC_PROVIDERS_ONLY and provider_name not in _free_provider_ids():
-        # Checked before the quota increment so a rejected request doesn't
-        # burn the user's daily allowance.
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="This provider isn't available in the public pilot. Please pick a free-tier provider.",
+    # 1. Nothing indexed -> no model call, no budget spent.
+    total_chunks, bundled_chunks = ingestor.owner_summary(owner)
+    if total_chunks == 0:
+        return ChatResponse(
+            answer=NO_DOCUMENTS_MESSAGE, citations=[], incomplete=False, iterations=0, tool_trace=[],
+            provider="", model="", code="no_documents",
         )
 
-    _check_and_increment_quota(owner)
+    # 2. Routing class: free-tier providers may see the request ONLY when everything
+    #    this user has indexed is the bundled sample. Anything else is customer data.
+    data_class = DataClass.SAMPLE if bundled_chunks == total_chunks else DataClass.USER
 
+    # 3. Cost controls (DB-backed): per-user daily token budget, global daily spend cap.
     try:
-        provider = create_provider(provider_name)
-    except Exception:
-        logger.exception("Failed to initialize provider=%s owner=%s", provider_name, owner)
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Could not initialize provider '{provider_name}'.",
-        )
+        reservation = usage_limiter.reserve(owner, counts_against_spend=data_class is DataClass.USER)
+    except BudgetExceeded:
+        raise ApiError(429, "daily_budget", "You've reached today's usage limit. It resets at midnight UTC.")
+    except AtCapacity:
+        logger.error("GLOBAL DAILY SPEND CAP REACHED; refusing new requests until the UTC day rolls over")
+        raise ApiError(503, "at_capacity", "We're at capacity right now. Please try again later.", retry_after=300)
 
-    model_name = req.model or getattr(provider, "model", "unknown")
+    meter = UsageMeter()
     agent_logger = AgentLogger(verbose=True)
-    agent = AgentLoop(
-        provider=provider,
-        ingestor=ingestor,
-        owner=owner,
-        provider_name=provider_name,
-        model_name=model_name,
-        logger=agent_logger,
-    )
-
+    outcome = "error"
+    result = None
+    provider_id = model_id = ""
     try:
+        provider = router.provider_for(data_class, meter)
+        provider_id, model_id = provider.provider_id, provider.model
+        agent = AgentLoop(
+            provider=provider,
+            ingestor=ingestor,
+            owner=owner,
+            provider_name=provider_id,
+            model_name=model_id,
+            should_stop=lambda: meter.total_tokens >= REQUEST_TOKEN_CEILING,
+            logger=agent_logger,
+        )
         result = agent.ask(req.question, initial_top_k=req.top_k)
+        outcome = "ok"
+    except NoProviderAvailable:
+        logger.error("no provider available for data_class=%s owner=%s", data_class.value, owner)
+        if data_class is DataClass.SAMPLE:
+            # Deliberately NOT retried on the paid providers: the demo must never spend the paid budget.
+            outcome = "sample_unavailable"
+            raise ApiError(503, "sample_unavailable", SAMPLE_UNAVAILABLE_MESSAGE, retry_after=60)
+        outcome = "unavailable"
+        raise ApiError(503, "unavailable", "The assistant is temporarily unavailable. Please try again later.", retry_after=60)
+    except ProviderUnavailable as exc:
+        request_was_rejected = exc.last_error is not None and exc.last_error.kind == "bad_request"
+        if data_class is DataClass.SAMPLE and not request_was_rejected:
+            # Every free provider failed (busy, out of credit, bad key): the sample is simply unavailable.
+            outcome = "sample_unavailable"
+            raise ApiError(503, "sample_unavailable", SAMPLE_UNAVAILABLE_MESSAGE, retry_after=60)
+        if exc.busy:
+            outcome = "busy"
+            raise ApiError(503, "busy", "The assistant is busy right now. Please try again in a moment.", retry_after=5)
+        outcome = "error"
+        raise ApiError(500, "error", "Something went wrong answering your question. Please try again.")
+    except EmptyAnswerError:
+        outcome = "error"
+        logger.error("empty answer after retry owner=%s provider=%s model=%s", owner, meter.last_provider, meter.last_model)
+        raise ApiError(500, "error", "The assistant couldn't produce an answer. Please try again.")
+    except PolicyViolation:
+        outcome = "policy_violation"
+        logger.critical("ROUTING POLICY VIOLATION blocked a provider call owner=%s data_class=%s", owner, data_class.value, exc_info=True)
+        raise ApiError(500, "error", "Something went wrong answering your question. Please try again.")
     except Exception:
-        logger.exception("Agent loop error owner=%s provider=%s", owner, provider_name)
-        raise HTTPException(status_code=500, detail="Something went wrong answering your question. Please try again.")
+        outcome = "error"
+        logger.exception("Agent loop error owner=%s data_class=%s", owner, data_class.value)
+        raise ApiError(500, "error", "Something went wrong answering your question. Please try again.")
+    finally:
+        try:
+            usage_limiter.settle(reservation, meter.records)
+        except Exception:  # noqa: BLE001 - never mask the real outcome with a bookkeeping error
+            logger.exception("failed to record usage owner=%s", owner)
+        agent_logger.log_request(
+            owner=owner,
+            status=outcome,
+            data_class=data_class.value,
+            provider=meter.last_provider or provider_id,
+            model=meter.last_model or model_id,
+            input_tokens=meter.input_tokens,
+            output_tokens=meter.output_tokens,
+            est_cost_usd=meter.cost_usd,
+            latency_ms=int((time.monotonic() - started) * 1000),
+            calls=len(meter.records),
+            failover=meter.failover_used,
+            iterations=result.iterations if result else None,
+            abstained=result.abstained if result else False,
+        )
 
     citations_hydrated: List[CitationItem] = []
     for c in result.citations:
@@ -401,8 +547,9 @@ def chat_endpoint(req: ChatRequest, owner: str = Depends(auth.get_current_user))
         incomplete=result.incomplete,
         iterations=result.iterations,
         tool_trace=trace_items,
-        provider=provider_name,
-        model=model_name,
+        provider=meter.last_provider,
+        model=meter.last_model,
+        abstained=result.abstained,
     )
 
 

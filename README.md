@@ -13,7 +13,9 @@ pip install -r requirements.txt
 copy .env.example .env        # or `cp` on macOS/Linux
 ```
 
-Edit `.env` and set at least one provider API key (Groq's free tier is the quickest to get running — https://console.groq.com). `.env.example` documents every environment variable this app reads, including the public-pilot safety-net vars (`PUBLIC_PROVIDERS_ONLY`, `MAX_UPLOAD_MB`, `SESSION_TTL_DAYS`, `LOGIN_ATTEMPT_LIMIT`/`SIGNUP_ATTEMPT_LIMIT`/`AUTH_ATTEMPT_WINDOW_SECONDS`).
+Edit `.env`. **Routing policy:** documents a user uploads are only ever sent to *paid* providers — set `PRIMARY_PROVIDER` and `FALLBACK_PROVIDER` (two different vendors: `anthropic`, `openai` or `deepseek`), each with its `<PROVIDER>_API_KEY`, `<PROVIDER>_MODEL` and per-million-token prices. Groq, NVIDIA and Cerebras (free tiers) may only serve the bundled sample contract, tried in that order (`SAMPLE_PROVIDERS`); if none is usable the sample reports "temporarily unavailable" and does **not** fall back to the paid providers. There are **no default model ids** (they get retired): each configured model is checked against the provider's model list at startup, and a provider whose model isn't served is disabled with an error in the log. `/api/health` returns 503 until at least one paid provider is valid.
+
+To just try the app with the bundled sample contract, `GROQ_API_KEY` + `GROQ_MODEL` are enough (the sample works; `/api/health` will report `provider: fail` and uploads will be refused until a paid provider is configured). `.env.example` documents every environment variable, including the cost controls (`USER_DAILY_TOKEN_BUDGET`, `GLOBAL_DAILY_SPEND_CAP_USD`), retry/failover settings, and the abuse limits.
 
 Run the web app:
 

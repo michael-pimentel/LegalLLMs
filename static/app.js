@@ -21,6 +21,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const activeModelTag = document.getElementById("activeModelTag");
   const documentList = document.getElementById("documentList");
   const totalChunkBadge = document.getElementById("totalChunkBadge");
+  const sampleNotice = document.getElementById("sampleNotice");
   const dropzone = document.getElementById("dropzone");
   const fileInput = document.getElementById("fileInput");
   const statusText = document.getElementById("statusText");
@@ -291,21 +292,24 @@ document.addEventListener("DOMContentLoaded", () => {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          // The server chooses the provider and model (routing policy); the
+          // client no longer sends either.
           question: question,
-          provider: currentProvider,
           top_k: 5,
         }),
       });
 
       if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.detail || "Error completing request");
+        const errorData = await response.json().catch(() => ({}));
+        const failure = new Error(errorData.detail || "Error completing request");
+        failure.code = errorData.code;
+        throw failure;
       }
 
       const data = await response.json();
       updateBotMessage(botRow, data);
     } catch (err) {
-      updateBotMessageError(botRow, err.message);
+      updateBotMessageError(botRow, err.message, err.code);
     } finally {
       setProcessing(false);
       questionInput.focus();
@@ -319,7 +323,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const res = await fetch("/api/providers");
       const data = await res.json();
       providerSelect.innerHTML = "";
-      
+      if (!data.providers.length) activeModelTag.textContent = "No model available";
+
       let selectedFound = false;
 
       data.providers.forEach((p) => {
@@ -361,9 +366,17 @@ document.addEventListener("DOMContentLoaded", () => {
       const res = await authFetch("/api/documents");
       const data = await res.json();
       renderDocumentList(data.documents, data.total_chunks);
+      setSampleNotice(data.sample_only);
     } catch (err) {
       documentList.innerHTML = `<div class="doc-skeleton">Could not load documents</div>`;
     }
+  }
+
+  // The server says whether this user's questions currently go to free third-party
+  // providers (i.e. only the bundled sample is indexed). Show the "don't enter
+  // confidential information" notice above the chat input exactly then.
+  function setSampleNotice(sampleOnly) {
+    sampleNotice.hidden = !sampleOnly;
   }
 
   function renderDocumentList(docs, totalChunks) {
@@ -410,6 +423,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // the same {filename, indexed_chunks, documents} shape on success.
   function applyUploadResult(data) {
     renderDocumentList(data.documents, data.documents.reduce((acc, d) => acc + d.chunk_count, 0));
+    setSampleNotice(data.sample_only);
     statusText.textContent = `Ingested ${data.filename} (${data.indexed_chunks} chunks)`;
   }
 
@@ -556,9 +570,13 @@ document.addEventListener("DOMContentLoaded", () => {
     scrollToBottom();
   }
 
-  function updateBotMessageError(row, errorMsg) {
+  // "busy" / "at_capacity" / "daily_budget" are expected, retryable or
+  // explainable conditions, so they read as plain messages; only a real
+  // failure gets the "Error:" prefix.
+  function updateBotMessageError(row, errorMsg, code) {
     const bubble = row.querySelector(".message-bubble");
-    bubble.innerHTML = `<div class="text-content" style="color: var(--accent-rose);">Error: ${escapeHtml(errorMsg)}</div>`;
+    const prefix = !code || code === "error" ? "Error: " : "";
+    bubble.innerHTML = `<div class="text-content" style="color: var(--accent-rose);">${prefix}${escapeHtml(errorMsg)}</div>`;
   }
 
   async function openDocumentInspector(source, highlightChunkId = null, highlightLabel = null) {
