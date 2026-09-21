@@ -710,6 +710,29 @@ select:focus-visible,
   max-width: 540px;
 }
 
+.try-sample-btn {
+  background: var(--accent-indigo);
+  color: #fff;
+  border: none;
+  border-radius: var(--radius-md);
+  padding: 0.6rem 1.25rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.2s ease, transform 0.2s ease;
+}
+
+.try-sample-btn:hover {
+  background: var(--accent-indigo-hover);
+  transform: translateY(-1px);
+}
+
+.try-sample-btn:disabled {
+  background: var(--border-color);
+  cursor: not-allowed;
+  transform: none;
+}
+
 .suggestion-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
@@ -819,6 +842,7 @@ select:focus-visible,
 
 .text-content {
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   line-height: 1.6;
 }
 

@@ -29,6 +29,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const sendBtn = document.getElementById("sendBtn");
   const messagesViewport = document.getElementById("messagesViewport");
   const welcomeCard = document.getElementById("welcomeCard");
+  const trySampleBtn = document.getElementById("trySampleBtn");
   const messagesList = document.getElementById("messagesList");
   const newChatBtn = document.getElementById("newChatBtn");
   const citationModal = document.getElementById("citationModal");
@@ -124,7 +125,15 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  logoutBtn.addEventListener("click", () => {
+  logoutBtn.addEventListener("click", async () => {
+    try {
+      await fetch("/api/logout", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+    } catch (err) {
+      // Network error talking to /api/logout shouldn't block a client-side logout.
+    }
     showAuthScreen();
   });
 
@@ -397,6 +406,13 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  // Shared by handleFileUpload and handleTrySample — both endpoints return
+  // the same {filename, indexed_chunks, documents} shape on success.
+  function applyUploadResult(data) {
+    renderDocumentList(data.documents, data.documents.reduce((acc, d) => acc + d.chunk_count, 0));
+    statusText.textContent = `Ingested ${data.filename} (${data.indexed_chunks} chunks)`;
+  }
+
   async function handleFileUpload(file) {
     statusText.textContent = `Uploading ${file.name}...`;
     const formData = new FormData();
@@ -413,14 +429,35 @@ document.addEventListener("DOMContentLoaded", () => {
         throw new Error(err.detail || "Upload failed");
       }
 
-      const data = await res.json();
-      renderDocumentList(data.documents, data.documents.reduce((acc, d) => acc + d.chunk_count, 0));
-      statusText.textContent = `Ingested ${data.filename} (${data.indexed_chunks} chunks)`;
+      applyUploadResult(await res.json());
     } catch (err) {
       alert(`Upload error: ${err.message}`);
       statusText.textContent = "Upload failed";
     }
   }
+
+  async function handleTrySample() {
+    trySampleBtn.disabled = true;
+    statusText.textContent = "Loading sample contract...";
+
+    try {
+      const res = await authFetch("/api/sample-contract", { method: "POST" });
+
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.detail || "Could not load the sample contract");
+      }
+
+      applyUploadResult(await res.json());
+    } catch (err) {
+      alert(`Sample contract error: ${err.message}`);
+      statusText.textContent = "Sample contract failed to load";
+    } finally {
+      trySampleBtn.disabled = false;
+    }
+  }
+
+  trySampleBtn.addEventListener("click", handleTrySample);
 
   function setProcessing(processing) {
     isProcessing = processing;
