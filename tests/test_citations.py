@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from agent.loop import Citation, _extract_citations, _validate_citations
 
 
@@ -126,14 +128,67 @@ def test_extract_citations_is_case_insensitive_on_the_keyword() -> None:
     assert ids == ["real:1"]
 
 
-def test_extract_citations_only_strips_the_first_line_when_there_are_two() -> None:
-    """Known limitation: _extract_citations uses re.search (first match only),
-    so if a model ever emits a second CITATIONS line further down, it leaks
-    into the user-visible answer text verbatim and its IDs are never even
-    considered — not a crash, but a real display/data-loss bug."""
+def test_extract_citations_strips_every_citations_line_and_merges_their_ids() -> None:
+    """Previously only the first CITATIONS line was handled and a second one leaked
+    into the visible answer (and its ids were lost). Both are now consumed."""
     text = "Answer text.\nCITATIONS: real:1\nSome trailing note.\nCITATIONS: real:2"
 
     clean_text, ids = _extract_citations(text)
 
-    assert ids == ["real:1"]
-    assert "CITATIONS: real:2" in clean_text  # documents the leak, not the desired behavior
+    assert ids == ["real:1", "real:2"]
+    assert clean_text == "Answer text.\nSome trailing note."
+    assert "CITATIONS" not in clean_text
+
+
+# --- format variants models actually produce -------------------------------------------
+
+@pytest.mark.parametrize("line,expected_ids", [
+    ("CITATIONS: a:1, b:2", ["a:1", "b:2"]),
+    ("*CITATIONS:*", []),                        # the variant seen from a real model: bold, no ids
+    ("*CITATIONS:* a:1, b:2", ["a:1", "b:2"]),
+    ("**CITATIONS:** a:1, b:2", ["a:1", "b:2"]),
+    ("**CITATIONS**: a:1", ["a:1"]),
+    ("__CITATIONS:__ a:1", ["a:1"]),
+    ("_CITATIONS:_ a:1", ["a:1"]),
+    ("`CITATIONS:` a:1", ["a:1"]),
+    ("- CITATIONS: a:1", ["a:1"]),
+    ("> CITATIONS: a:1", ["a:1"]),
+    ("Citations: a:1", ["a:1"]),
+    ("citations: a:1", ["a:1"]),
+    ("  CITATIONS:   a:1  ,  b:2  ", ["a:1", "b:2"]),
+    ("CITATIONS: [a:1, b:2]", ["a:1", "b:2"]),   # bracketed
+    ("CITATIONS: `a:1`, `b:2`", ["a:1", "b:2"]),  # backticked ids
+    ("CITATIONS: **a:1**, b:2", ["a:1", "b:2"]),
+    ("CITATIONS: a:1; b:2", ["a:1", "b:2"]),     # semicolons
+    ("**CITATIONS: a:1, b:2**", ["a:1", "b:2"]),  # whole line bold
+])
+def test_extract_citations_accepts_markdown_decorated_variants(line: str, expected_ids: list[str]) -> None:
+    clean_text, ids = _extract_citations(f"The term is one year.\n{line}")
+
+    assert ids == expected_ids
+    assert clean_text == "The term is one year."  # the line never leaks into the visible answer
+
+
+def test_extract_citations_reads_a_bullet_list_under_an_empty_header() -> None:
+    text = "The term is one year.\nCITATIONS:\n- a:1\n- b:2\n* c:3"
+
+    clean_text, ids = _extract_citations(text)
+
+    assert ids == ["a:1", "b:2", "c:3"]
+    assert clean_text == "The term is one year."
+
+
+def test_extract_citations_keeps_ids_that_contain_spaces_and_underscores() -> None:
+    """Chunk ids embed the filename, so `My_Contract v2` is a legitimate id."""
+    _, ids = _extract_citations("Answer.\nCITATIONS: 3f2a:My_Contract v2:4, 3f2a:other:1")
+
+    assert ids == ["3f2a:My_Contract v2:4", "3f2a:other:1"]
+
+
+def test_extract_citations_does_not_treat_the_word_in_prose_as_a_citation_line() -> None:
+    text = "See the citations: section of the contract for details."
+
+    clean_text, ids = _extract_citations(text)
+
+    assert ids == []
+    assert clean_text == text

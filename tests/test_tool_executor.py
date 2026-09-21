@@ -4,7 +4,8 @@ import json
 
 import pytest
 
-from tools.executor import ToolExecutionError, ToolExecutor
+import tools.executor as executor_module
+from tools.executor import MAX_TOP_K, ToolExecutor
 
 
 class FakeIngestor:
@@ -124,8 +125,74 @@ def test_search_again_missing_query_returns_error() -> None:
 
 # --- dispatch routing ---------------------------------------------------
 
-def test_dispatch_unknown_tool_name_raises() -> None:
+def test_dispatch_unknown_tool_name_returns_an_error_result_instead_of_raising() -> None:
+    """A model that hallucinates a tool name must get an error it can read and
+    recover from, not turn the whole request into a 500."""
     executor = ToolExecutor(FakeIngestor(), owner="test-user")
 
-    with pytest.raises(ToolExecutionError):
-        executor.dispatch("not_a_real_tool", {})
+    result = json.loads(executor.dispatch("delete_everything", {}))
+
+    assert "Unknown tool" in result["error"]
+    assert "search_again_with_different_query" in result["error"]  # tells the model what exists
+
+
+@pytest.mark.parametrize("bad_arguments", [None, "query=renewal", ["renewal"], 42])
+def test_dispatch_with_non_object_arguments_returns_an_error_result(bad_arguments) -> None:
+    executor = ToolExecutor(FakeIngestor(), owner="test-user")
+
+    result = json.loads(executor.dispatch("search_again_with_different_query", bad_arguments))
+
+    assert "error" in result
+
+
+@pytest.mark.parametrize("bad_top_k", ["many", "", None, [3], {"n": 3}, True, float("nan")])
+def test_search_again_falls_back_to_the_default_top_k_on_garbage(bad_top_k) -> None:
+    ingestor = FakeIngestor()
+    executor = ToolExecutor(ingestor, owner="test-user")
+
+    executor.dispatch("search_again_with_different_query", {"query": "renewal", "top_k": bad_top_k})
+
+    assert ingestor.query_calls == [("renewal", 5)]
+
+
+@pytest.mark.parametrize("requested,expected", [(100000, MAX_TOP_K), (-4, 1), (0, 1), ("7", 7)])
+def test_search_again_clamps_the_model_supplied_top_k(requested, expected) -> None:
+    """The model picks top_k; it can't be allowed to pull the whole corpus into the prompt."""
+    ingestor = FakeIngestor()
+    executor = ToolExecutor(ingestor, owner="test-user")
+
+    executor.dispatch("search_again_with_different_query", {"query": "renewal", "top_k": requested})
+
+    assert ingestor.query_calls == [("renewal", min(expected, MAX_TOP_K))]
+
+
+@pytest.mark.parametrize("bad_query", [123, ["renewal"], {"q": "x"}])
+def test_search_again_rejects_a_non_string_query(bad_query) -> None:
+    executor = ToolExecutor(FakeIngestor(), owner="test-user")
+
+    result = json.loads(executor.dispatch("search_again_with_different_query", {"query": bad_query}))
+
+    assert "must be a string" in result["error"]
+
+
+@pytest.mark.parametrize("bad_id", [123, ["a"], {"id": 1}])
+def test_fetch_parent_section_rejects_a_non_string_chunk_id(bad_id) -> None:
+    executor = ToolExecutor(FakeIngestor(), owner="test-user")
+
+    result = json.loads(executor.dispatch("fetch_parent_section", {"chunk_id": bad_id}))
+
+    assert "must be a string" in result["error"]
+
+
+def test_tool_results_are_capped_in_size(monkeypatch) -> None:
+    monkeypatch.setattr(executor_module, "MAX_RESULT_CHARS", 500)
+    big = {"chunk_id": "o:doc:0", "text": "x" * 5000, "metadata": {"parent_section": "Section 1"}}
+    ingestor = FakeIngestor(chunks={"o:doc:0": big}, results=[{**big, "distance": 0.1}])
+    executor = ToolExecutor(ingestor, owner="test-user")
+
+    fetched = json.loads(executor.dispatch("fetch_parent_section", {"chunk_id": "o:doc:0"}))
+    searched = json.loads(executor.dispatch("search_again_with_different_query", {"query": "x"}))
+
+    assert len(fetched["text"]) <= 500 and fetched["text"].endswith("[truncated]")
+    truncation_note = "\n[truncated]"
+    assert sum(len(r["text"]) for r in searched["results"]) <= 500 + len(truncation_note)
