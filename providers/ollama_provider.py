@@ -6,7 +6,16 @@ from typing import Any
 
 import requests
 
-from .base import BaseLLMProvider, LLMResponse, ToolCall, ToolSpec
+from .base import (
+    BaseLLMProvider,
+    LLMResponse,
+    ProviderError,
+    ToolCall,
+    ToolSpec,
+    Usage,
+    classify_status,
+    clean_error_body,
+)
 
 
 def _to_ollama_messages(messages: list[dict[str, Any]], system_prompt: str | None) -> list[dict[str, Any]]:
@@ -49,9 +58,30 @@ class OllamaProvider(BaseLLMProvider):
     "tools" field, so tool calling only works through the chat endpoint.
     """
 
-    def __init__(self, base_url: str | None = None, model: str | None = None) -> None:
+    def __init__(
+        self,
+        base_url: str | None = None,
+        model: str | None = None,
+        *,
+        max_output_tokens: int = 1024,
+        timeout_seconds: float = 120.0,
+    ) -> None:
         self.base_url = base_url or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-        self.model = model or os.getenv("OLLAMA_MODEL", "llama3.2")
+        self.model = model or os.getenv("OLLAMA_MODEL") or ""
+        if not self.model:
+            raise ValueError("OLLAMA_MODEL is required")
+        self.max_output_tokens = max_output_tokens
+        self.timeout_seconds = timeout_seconds
+
+    def list_models(self) -> set[str]:
+        try:
+            response = requests.get(f"{self.base_url}/api/tags", timeout=10)
+        except (requests.RequestException, OSError) as exc:
+            raise ProviderError(f"Could not reach ollama: {type(exc).__name__}", kind="busy") from exc
+        if response.status_code >= 400:
+            body = clean_error_body(response.text)
+            raise ProviderError(f"HTTP {response.status_code} from ollama", kind=classify_status(response.status_code, body), status=response.status_code, body=body)
+        return {m["name"] for m in response.json().get("models", [])}
 
     def complete(
         self,
@@ -64,6 +94,7 @@ class OllamaProvider(BaseLLMProvider):
             "model": self.model,
             "messages": _to_ollama_messages(messages, system_prompt),
             "stream": False,
+            "options": {"num_predict": self.max_output_tokens},
         }
         if tools:
             payload["tools"] = [
@@ -78,8 +109,13 @@ class OllamaProvider(BaseLLMProvider):
                 for t in tools
             ]
 
-        response = requests.post(f"{self.base_url}/api/chat", json=payload, timeout=120)
-        response.raise_for_status()
+        try:
+            response = requests.post(f"{self.base_url}/api/chat", json=payload, timeout=self.timeout_seconds)
+        except (requests.RequestException, OSError) as exc:
+            raise ProviderError(f"ollama request failed: {type(exc).__name__}", kind="busy") from exc
+        if response.status_code >= 400:
+            body = clean_error_body(response.text)
+            raise ProviderError(f"HTTP {response.status_code} from ollama", kind=classify_status(response.status_code, body), status=response.status_code, body=body)
         data = response.json()
         message = data.get("message", {})
 
@@ -96,4 +132,8 @@ class OllamaProvider(BaseLLMProvider):
             text=message.get("content", ""),
             tool_calls=tool_calls,
             stop_reason="tool_use" if tool_calls else "end_turn",
+            usage=Usage(
+                input_tokens=int(data.get("prompt_eval_count") or 0),
+                output_tokens=int(data.get("eval_count") or 0),
+            ),
         )

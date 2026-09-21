@@ -1,28 +1,47 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from threading import Lock
 from typing import Any
 
 import requests
 
-from .base import BaseLLMProvider, LLMResponse, ToolCall, ToolSpec
-from .rate_limiter import TokenRateLimiter
+from .base import (
+    BaseLLMProvider,
+    LLMResponse,
+    ProviderError,
+    ToolCall,
+    ToolSpec,
+    Usage,
+    classify_status,
+    clean_error_body,
+    parse_retry_after,
+)
+from .rate_limiter import RateLimitExceeded, TokenRateLimiter
+
+# The longest a request will wait for room in the local token budget before giving
+# up so the router can fail over to another provider instead of sleeping.
+LIMITER_MAX_WAIT_SECONDS = float(os.getenv("LIMITER_MAX_WAIT_SECONDS", "5"))
 
 # Shared per-label limiters so throttling applies across the many short-lived
-# provider instances server.py creates (one per /api/chat request), not just
-# within a single request's lifetime.
+# provider instances created over the life of the process, not just within a
+# single request.
 _RATE_LIMITERS: dict[str, TokenRateLimiter] = {}
 _RATE_LIMITERS_LOCK = Lock()
 
 _TRIM_MARKER = "[earlier tool output omitted to stay within the token budget]"
 
+_CONNECT_TIMEOUT_SECONDS = 5.0
+_LIST_MODELS_TIMEOUT_SECONDS = 15.0
+
 
 def _estimate_tokens(text: str) -> int:
     """Rough ~4-chars-per-token estimate. Only used to decide whether to trim
-    context or wait before sending; the rate limiter is corrected afterwards
-    with the real `usage.total_tokens` the API reports."""
+    context or wait before sending, and as a conservative stand-in when a
+    provider reports no usage; the rate limiter is corrected afterwards with
+    the real usage the API reports."""
     return max(1, (len(text) + 3) // 4)
 
 
@@ -81,10 +100,27 @@ def _to_openai_messages(messages: list[dict[str, Any]], system_prompt: str | Non
     return out
 
 
+def _http_error(response: requests.Response) -> ProviderError:
+    try:
+        body = clean_error_body(response.text)
+    except Exception:  # noqa: BLE001 - a broken body must not mask the status
+        body = ""
+    status = response.status_code
+    headers = getattr(response, "headers", None) or {}
+    return ProviderError(
+        f"HTTP {status} from provider",
+        kind=classify_status(status, body),
+        status=status,
+        body=body,
+        retry_after=parse_retry_after(headers.get("Retry-After")),
+    )
+
+
 class OpenAICompatibleProvider(BaseLLMProvider):
     """Provider for any backend exposing an OpenAI-compatible /chat/completions
-    endpoint (Groq, NVIDIA NIM, etc.) — configured purely by base_url + api_key,
-    so adding a new such backend never requires a new provider class."""
+    endpoint (Groq, NVIDIA NIM, OpenAI, DeepSeek, ...) — configured purely by
+    base_url + api_key + model, so adding a new such backend never requires a
+    new provider class."""
 
     def __init__(
         self,
@@ -93,18 +129,24 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         model: str,
         label: str = "openai-compatible",
         *,
+        max_output_tokens: int = 1024,
+        max_tokens_param: str = "max_tokens",
+        timeout_seconds: float = 30.0,
         max_total_tokens: int | None = None,
         tokens_per_minute: int | None = None,
-        max_completion_tokens: int | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
         self.label = label
+        self.max_output_tokens = max_output_tokens
+        self.max_tokens_param = max_tokens_param
+        self.timeout_seconds = timeout_seconds
         self.max_total_tokens = max_total_tokens
-        self.max_completion_tokens = max_completion_tokens
         if not self.api_key:
             raise ValueError(f"An API key is required for provider '{label}'")
+        if not self.model:
+            raise ValueError(f"A model is required for provider '{label}'")
 
         self.rate_limiter: TokenRateLimiter | None = None
         if tokens_per_minute:
@@ -112,6 +154,29 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                 if label not in _RATE_LIMITERS:
                     _RATE_LIMITERS[label] = TokenRateLimiter(tokens_per_minute)
                 self.rate_limiter = _RATE_LIMITERS[label]
+
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.api_key}"}
+
+    def list_models(self) -> set[str]:
+        try:
+            response = requests.get(
+                f"{self.base_url}/models",
+                headers=self._headers(),
+                timeout=(_CONNECT_TIMEOUT_SECONDS, _LIST_MODELS_TIMEOUT_SECONDS),
+            )
+        except (requests.RequestException, OSError) as exc:
+            raise ProviderError(f"Could not reach {self.label} to list models: {type(exc).__name__}", kind="busy") from exc
+        if response.status_code >= 400:
+            raise _http_error(response)
+        try:
+            data = response.json()
+            entries = data["data"] if isinstance(data, dict) else data
+            ids = {str(entry["id"]) for entry in entries}
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ProviderError(f"Unparseable model list from {self.label}", kind="busy") from exc
+        # Gemini's OpenAI-compatible endpoint prefixes ids with "models/".
+        return {i.removeprefix("models/") for i in ids}
 
     def complete(
         self,
@@ -123,6 +188,8 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": _to_openai_messages(messages, system_prompt),
+            # Always capped: an uncapped completion is an uncapped bill.
+            self.max_tokens_param: self.max_output_tokens,
         }
         if tools:
             payload["tools"] = [
@@ -136,34 +203,80 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                 }
                 for t in tools
             ]
-        if self.max_completion_tokens:
-            payload["max_tokens"] = self.max_completion_tokens
 
         if self.max_total_tokens:
-            completion_reserve = self.max_completion_tokens or 1024
-            prompt_budget = max(self.max_total_tokens - completion_reserve, 512)
+            prompt_budget = max(self.max_total_tokens - self.max_output_tokens, 512)
             payload["messages"] = _trim_to_budget(payload["messages"], prompt_budget)
 
+        estimated_input = _estimate_tokens(json.dumps(payload))
         reservation = None
         if self.rate_limiter:
-            estimate = _estimate_tokens(json.dumps(payload)) + (self.max_completion_tokens or 0)
-            reservation = self.rate_limiter.acquire(estimate)
+            try:
+                reservation = self.rate_limiter.acquire(
+                    estimated_input + self.max_output_tokens, max_wait=LIMITER_MAX_WAIT_SECONDS
+                )
+            except RateLimitExceeded as exc:
+                # Our own throttle, not the provider's 429: same handling (transient,
+                # failover-eligible), but we know how long the wait would be.
+                raise ProviderError(
+                    f"{self.label} local token budget spent",
+                    kind="busy",
+                    status=429,
+                    body=f"local rate limit: about {exc.wait:.0f}s until the token window has room",
+                    retry_after=exc.wait,
+                ) from exc
 
-        headers = {"Authorization": f"Bearer {self.api_key}"}
-        try:
-            response = requests.post(f"{self.base_url}/chat/completions", json=payload, headers=headers, timeout=120)
-            response.raise_for_status()
-        except Exception:
-            if reservation is not None:
+        def _release() -> None:
+            if reservation is not None and self.rate_limiter is not None:
                 self.rate_limiter.record_actual(reservation, 0)
-            raise
 
-        data = response.json()
-        if reservation is not None:
-            actual_tokens = (data.get("usage") or {}).get("total_tokens")
-            if actual_tokens is not None:
-                self.rate_limiter.record_actual(reservation, actual_tokens)
-        message = data["choices"][0]["message"]
+        try:
+            response = requests.post(
+                f"{self.base_url}/chat/completions",
+                json=payload,
+                headers=self._headers(),
+                timeout=(_CONNECT_TIMEOUT_SECONDS, self.timeout_seconds),
+            )
+        except (requests.RequestException, OSError) as exc:
+            _release()
+            raise ProviderError(
+                f"{self.label} request failed: {type(exc).__name__}", kind="busy"
+            ) from exc
+
+        if response.status_code >= 400:
+            _release()
+            raise _http_error(response)
+
+        try:
+            data = response.json()
+            choice = data["choices"][0]
+            message = choice["message"]
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            _release()
+            raise ProviderError(
+                f"Unparseable response from {self.label}",
+                kind="busy",
+                status=response.status_code,
+                body=clean_error_body(getattr(response, "text", "")),
+            ) from exc
+
+        raw_usage = data.get("usage") or {}
+        if raw_usage.get("prompt_tokens") is not None or raw_usage.get("completion_tokens") is not None:
+            usage = Usage(
+                input_tokens=int(raw_usage.get("prompt_tokens") or 0),
+                output_tokens=int(raw_usage.get("completion_tokens") or 0),
+            )
+        else:
+            # No usage reported: assume the worst reasonable case rather than
+            # zero, so cost controls never under-count.
+            usage = Usage(
+                input_tokens=estimated_input,
+                output_tokens=_estimate_tokens(message.get("content") or ""),
+                estimated=True,
+            )
+
+        if reservation is not None and self.rate_limiter is not None:
+            self.rate_limiter.record_actual(reservation, usage.total_tokens)
 
         tool_calls: list[ToolCall] = []
         for call in message.get("tool_calls") or []:
@@ -173,14 +286,24 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                 arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
             except json.JSONDecodeError:
                 arguments = {}
+            if not isinstance(arguments, dict):
+                arguments = {}
             tool_calls.append(ToolCall(
                 id=call.get("id") or f"call_{uuid.uuid4().hex[:12]}",
                 name=function["name"],
                 arguments=arguments,
             ))
 
+        if tool_calls:
+            stop_reason = "tool_use"
+        elif choice.get("finish_reason") == "length":
+            stop_reason = "max_tokens"
+        else:
+            stop_reason = "end_turn"
+
         return LLMResponse(
             text=message.get("content") or "",
             tool_calls=tool_calls,
-            stop_reason="tool_use" if tool_calls else "end_turn",
+            stop_reason=stop_reason,
+            usage=usage,
         )
