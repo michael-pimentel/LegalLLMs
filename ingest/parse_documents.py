@@ -11,7 +11,7 @@ def read_text_from_path(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix == ".pdf":
         return read_pdf(path)
-    if suffix in {".docx", ".doc"}:
+    if suffix == ".docx":
         return read_docx(path)
     if suffix == ".txt":
         return path.read_text(encoding="utf-8")
@@ -29,4 +29,4 @@ def read_docx(path: Path) -> str:
 
 
 def iter_documents(folder: Path) -> List[Path]:
-    return sorted([p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in {".pdf", ".docx", ".doc", ".txt"}])
+    return sorted([p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in {".pdf", ".docx", ".txt"}])
