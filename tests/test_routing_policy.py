@@ -22,7 +22,7 @@ from providers.registry import (
 )
 from providers.resilient import NoProviderAvailable, ProviderRouter, ResilientProvider, RetryConfig, UsageMeter
 from providers.base import ProviderUnavailable
-from tests._stubs import BASE_ENV, StubProvider, answer, busy, failure, make_registry, make_stubs
+from tests._stubs import BASE_ENV, FakeClock, StubProvider, answer, busy, failure, make_registry, make_stubs
 
 NO_SLEEP = dict(sleep=lambda _s: None)
 _SETTINGS = ProviderSettings("k", "m", 1024, 30.0, 0.0, 0.0)
@@ -191,8 +191,9 @@ def test_cerebras_is_validated_against_its_model_list_at_startup(caplog) -> None
 
     assert registry.status("cerebras").state == "disabled"
     assert "not served" in registry.status("cerebras").reason
-    assert any("PROVIDER DISABLED provider=cerebras" in r.message for r in caplog.records)
+    assert any("PROVIDER DISABLED until restart: provider=cerebras" in r.message for r in caplog.records)
     assert _ids(registry.routable_handles(DataClass.SAMPLE)) == ["groq", "nvidia"]
+    assert stubs["cerebras"].probe_calls == 0  # not listed -> never probed
 
 
 def test_the_real_cerebras_provider_uses_the_documented_endpoint_and_output_cap_parameter(monkeypatch) -> None:
@@ -280,12 +281,14 @@ def test_a_provider_whose_configured_model_is_not_served_is_disabled_loudly(capl
     stubs = make_stubs()
     stubs["anthropic"].served = {"some-other-model"}
 
-    with caplog.at_level(logging.ERROR, logger="legalllms.providers"):
+    with caplog.at_level(logging.WARNING, logger="legalllms.providers"):
         registry = make_registry(stubs)
 
     assert registry.status("anthropic").state == "disabled"
     assert "not served" in registry.status("anthropic").reason
-    assert any("PROVIDER DISABLED provider=anthropic" in r.message for r in caplog.records)
+    assert "claude-test" not in registry.status("anthropic").reason  # model ids stay out of the public reason
+    assert "claude-test" in registry.status("anthropic").detail  # ...but are in the log detail
+    assert any("PROVIDER DISABLED until restart: provider=anthropic" in r.message for r in caplog.records)
     # ...and it is out of routing, so the fallback carries the load.
     assert _ids(registry.routable_handles(DataClass.USER)) == ["openai"]
 
@@ -332,29 +335,42 @@ def test_a_rejected_api_key_at_validation_disables_the_provider() -> None:
     registry = make_registry(stubs)
 
     assert registry.status("openai").state == "disabled"
-    assert "invalid api key" in registry.status("openai").reason
+    assert registry.status("openai").category == "auth"
+    assert "authentication rejected (HTTP 401)" in registry.status("openai").reason
+    assert "invalid api key" not in registry.status("openai").reason  # upstream body: log detail only
+    assert "invalid api key" in registry.status("openai").detail
 
 
-def test_a_transient_model_list_failure_is_retried_then_left_usable_but_unverified() -> None:
+def test_a_transient_model_list_failure_is_retried_then_the_provider_waits_for_its_reprobe() -> None:
+    """Listing is free, so it gets quick retries; if it still fails the provider is NOT
+    routable (it was never validated) and is re-validated on the backoff schedule."""
     stubs = make_stubs()
     stubs["anthropic"].list_error = busy(body="upstream hiccup")
 
     registry = make_registry(stubs)
 
     assert stubs["anthropic"].list_calls == 3  # retried
-    assert registry.status("anthropic").state == "unknown"
-    assert "anthropic" in _ids(registry.routable_handles(DataClass.USER))  # still usable
-    assert registry.valid_paid_count() == 1  # but not counted as verified for /api/health
+    assert stubs["anthropic"].probe_calls == 0  # never got as far as the probe
+    assert registry.status("anthropic").state == "retrying"
+    assert _ids(registry.routable_handles(DataClass.USER)) == ["openai"]  # not routable
+    assert registry.valid_paid_count() == 1
 
 
-def test_revalidation_re_enables_a_provider_once_its_model_is_served_again() -> None:
+def test_a_permanently_disabled_provider_comes_back_only_after_a_restart() -> None:
+    """The background loop never re-probes a permanent failure; a restart (a fresh
+    validation, here `validate()`) re-enables it once the underlying problem is fixed."""
+    clock = FakeClock()
     stubs = make_stubs()
     stubs["anthropic"].served = set()
-    registry = make_registry(stubs)
+    registry = make_registry(stubs, clock=clock)
     assert registry.status("anthropic").state == "disabled"
 
-    stubs["anthropic"].served = {"claude-test"}
-    registry.validate("anthropic")
+    stubs["anthropic"].served = {"claude-test"}  # fixed upstream...
+    clock.advance(24 * 3600)
+    registry.reprobe_due()
+    assert registry.status("anthropic").state == "disabled"  # ...but nothing re-probes it
+
+    registry.validate("anthropic")  # what a restart does
 
     assert registry.status("anthropic").state == "ok"
     assert _ids(registry.routable_handles(DataClass.USER)) == ["anthropic", "openai"]

@@ -62,6 +62,12 @@ class StubProvider(BaseLLMProvider):
         self.served = served if served is not None else {model}
         self.list_error: Exception | None = None
         self.list_calls = 0
+        # Probe outcomes: `probe_script` is consumed one entry per probe (an Exception
+        # to raise, or None for success); once it's empty, `probe_error` (if set) is
+        # raised on every probe, otherwise the probe succeeds.
+        self.probe_script: list[Exception | None] = []
+        self.probe_error: Exception | None = None
+        self.probe_calls = 0
 
     def complete(self, messages, *, system_prompt=None, tools=None) -> LLMResponse:
         self.calls.append({"messages": messages, "system_prompt": system_prompt, "tools": tools})
@@ -76,6 +82,30 @@ class StubProvider(BaseLLMProvider):
             raise self.list_error
         return set(self.served)
 
+    def probe(self) -> Usage:
+        self.probe_calls += 1
+        if self.probe_script:
+            outcome = self.probe_script.pop(0)
+            if outcome is not None:
+                raise outcome
+            return Usage(5, 1)
+        if self.probe_error is not None:
+            raise self.probe_error
+        return Usage(5, 1)
+
+
+class FakeClock:
+    """Manually advanced monotonic clock for backoff tests."""
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
 
 def make_stubs(**scripts: list[Any]) -> dict[str, StubProvider]:
     """One stub per routable provider id; pass `anthropic=[...]` etc. to script them."""
@@ -87,14 +117,17 @@ def make_registry(
     env: dict[str, str] | None = None,
     *,
     validate: bool = True,
+    clock=None,
 ) -> ProviderRegistry:
     stubs = stubs if stubs is not None else make_stubs()
     env = dict(BASE_ENV if env is None else env)
+    extra = {"clock": clock} if clock is not None else {}
     registry = ProviderRegistry(
         load_routing_config(env),
         env=env,
         factory=lambda spec, settings: stubs[spec.id],
         sleep=lambda _seconds: None,
+        **extra,
     )
     if validate:
         registry.validate_all()

@@ -178,6 +178,41 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         # Gemini's OpenAI-compatible endpoint prefixes ids with "models/".
         return {i.removeprefix("models/") for i in ids}
 
+    def probe(self) -> Usage:
+        """One 1-token completion, no tools, no system prompt. Bypasses the local
+        token limiter: it's a single tiny request and only runs at startup or when
+        re-enabling a provider. Any 2xx with a `choices` array counts as success —
+        reasoning models legitimately return empty content at a 1-token cap."""
+        payload = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": "ping"}],
+            self.max_tokens_param: 1,
+        }
+        try:
+            response = requests.post(
+                f"{self.base_url}/chat/completions",
+                json=payload,
+                headers=self._headers(),
+                timeout=(_CONNECT_TIMEOUT_SECONDS, self.timeout_seconds),
+            )
+        except (requests.RequestException, OSError) as exc:
+            raise ProviderError(f"{self.label} probe failed: {type(exc).__name__}", kind="busy") from exc
+        if response.status_code >= 400:
+            raise _http_error(response)
+        try:
+            data = response.json()
+            if not isinstance(data["choices"], list) or not data["choices"]:
+                raise ValueError("empty choices")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ProviderError(
+                f"Unparseable probe response from {self.label}",
+                kind="busy",
+                status=response.status_code,
+                body=clean_error_body(getattr(response, "text", "")),
+            ) from exc
+        usage = data.get("usage") or {}
+        return Usage(int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0))
+
     def complete(
         self,
         messages: list[dict[str, Any]],

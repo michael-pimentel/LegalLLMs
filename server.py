@@ -59,13 +59,14 @@ REQUEST_TOKEN_CEILING = int(os.getenv("REQUEST_TOKEN_CEILING", "60000"))
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # Verify each configured model is actually served, loudly disabling any that
-    # isn't (blocking network calls, so off the event loop). Then keep re-checking
-    # in the background: models get retired while the app is running.
+    # Validate every configured provider: its model must be listed AND a 1-token probe
+    # must succeed (blocking network calls, so off the event loop). Afterwards the only
+    # background activity is re-probing providers that failed TRANSIENTLY, on a
+    # 1m -> 5m -> 15m -> 1h backoff. Healthy providers are never polled.
     await asyncio.to_thread(registry.validate_all)
-    registry.start_background_revalidation()
+    registry.start_background_reprobing()
     yield
-    registry.stop_background_revalidation()
+    registry.stop_background_reprobing()
 
 
 app = FastAPI(title="LegalLLMs Web Assistant", version="1.0.0", lifespan=lifespan)
@@ -222,20 +223,35 @@ def _check_db() -> bool:
 
 @app.get("/api/health")
 def health_check() -> JSONResponse:
-    """200 only when the app can actually answer questions: the database and
-    Chroma respond, the embedding model is loaded, and at least one paid
-    provider's configured model was verified as served. Otherwise 503 - so the
-    platform stops routing to a container that can only return errors."""
+    """200 only when the app can serve both flows: the database and Chroma respond,
+    the embedding model is loaded, at least one free SAMPLE provider validated, and
+    at least one PAID provider validated (validated = model listed + 1-token probe
+    succeeded). Otherwise 503.
+
+    `providers` lists each configured provider's state and a public reason. It never
+    includes upstream error bodies, model ids or anything from the environment: the
+    full diagnostic detail goes to the server log only."""
     checks = {
         "database": _check("database", _check_db),
         "chroma": _check("chroma", lambda: ingestor.collection.count() >= 0),
         "embedder": _check("embedder", lambda: ingestor.embedder is not None),
-        "provider": _check("provider", lambda: registry.valid_paid_count() >= 1),
+        "sample_provider": _check("sample_provider", lambda: registry.valid_sample_count() >= 1),
+        "paid_provider": _check("paid_provider", lambda: registry.valid_paid_count() >= 1),
     }
+    try:
+        providers = registry.snapshot()
+    except Exception:  # noqa: BLE001 - never let reporting break the health check itself
+        logger.warning("could not build provider snapshot for /api/health", exc_info=True)
+        providers = []
     healthy = all(v == "ok" for v in checks.values())
     return JSONResponse(
         status_code=status.HTTP_200_OK if healthy else status.HTTP_503_SERVICE_UNAVAILABLE,
-        content={"status": "ok" if healthy else "unhealthy", "service": "LegalLLMs Assistant API", "checks": checks},
+        content={
+            "status": "ok" if healthy else "unhealthy",
+            "service": "LegalLLMs Assistant API",
+            "checks": checks,
+            "providers": providers,
+        },
     )
 
 
@@ -282,7 +298,7 @@ def list_providers() -> dict[str, Any]:
             "id": pid,
             "name": spec.label,
             "role": role,
-            "configured": state != "disabled",
+            "configured": state == "ok",
             "default_model": os.getenv(f"{pid.upper()}_MODEL", ""),
             "is_free": False,
         })

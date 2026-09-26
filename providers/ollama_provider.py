@@ -83,6 +83,24 @@ class OllamaProvider(BaseLLMProvider):
             raise ProviderError(f"HTTP {response.status_code} from ollama", kind=classify_status(response.status_code, body), status=response.status_code, body=body)
         return {m["name"] for m in response.json().get("models", [])}
 
+    def probe(self) -> Usage:
+        """One 1-token generation via /api/chat (the endpoint that honors tools)."""
+        payload = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": "ping"}],
+            "stream": False,
+            "options": {"num_predict": 1},
+        }
+        try:
+            response = requests.post(f"{self.base_url}/api/chat", json=payload, timeout=self.timeout_seconds)
+        except (requests.RequestException, OSError) as exc:
+            raise ProviderError(f"ollama probe failed: {type(exc).__name__}", kind="busy") from exc
+        if response.status_code >= 400:
+            body = clean_error_body(response.text)
+            raise ProviderError(f"HTTP {response.status_code} from ollama", kind=classify_status(response.status_code, body), status=response.status_code, body=body)
+        data = response.json()
+        return Usage(int(data.get("prompt_eval_count") or 0), int(data.get("eval_count") or 0))
+
     def complete(
         self,
         messages: list[dict[str, Any]],

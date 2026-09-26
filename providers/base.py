@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any
@@ -104,14 +105,29 @@ class ProviderUnavailable(Exception):
         self.last_error = last_error
 
 
-_BILLING_MARKERS = ("insufficient_quota", "credit balance", "billing", "exceeded your current quota", "payment required")
+# Billing problems that some APIs report as 400/403/429 instead of 402. "usage limit"
+# covers a spend limit set in a provider's console ("You have reached your specified
+# API usage limits") when it isn't reported as a 402 billing_error.
+_BILLING_MARKERS = (
+    "insufficient_quota", "credit balance", "billing", "exceeded your current quota",
+    "payment required", "usage limit",
+)
 
 _ERROR_BODY_LIMIT = 500
 
+# Key-shaped tokens (OpenAI/Anthropic sk-..., Groq gsk_..., NVIDIA nvapi-..., Cerebras
+# csk-..., Hugging Face hf_..., bearer tokens). Upstream error bodies sometimes echo a
+# (partially masked) key; they are logged, so they are scrubbed first.
+_SECRET_RE = re.compile(r"\b(?:sk-ant-|sk-proj-|sk-|gsk_|nvapi-|csk-|hf_)[A-Za-z0-9_\-*.]{6,}")
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-*]{8,}")
+
 
 def clean_error_body(body: Any) -> str:
-    """Collapse whitespace and truncate an upstream error body for logging."""
+    """Collapse whitespace, scrub key-shaped tokens, and truncate an upstream error
+    body for logging."""
     text = " ".join(str(body or "").split())
+    text = _SECRET_RE.sub("[redacted-key]", text)
+    text = _BEARER_RE.sub("Bearer [redacted]", text)
     return text[:_ERROR_BODY_LIMIT]
 
 
@@ -124,6 +140,8 @@ def classify_status(status: int, body: str = "") -> str:
     if status == 404:
         return "not_found"
     if status in {408, 409, 425, 429} or status >= 500:
+        return "busy"
+    if "overloaded" in lowered:  # an "overloaded" body under a 4xx is still transient
         return "busy"
     return "bad_request"
 
@@ -163,6 +181,14 @@ class BaseLLMProvider(ABC):
         raise NotImplementedError
 
     def list_models(self) -> set[str]:
-        """Model ids this provider's account can currently call. Used at
-        startup to verify the configured model is actually served."""
+        """Model ids this provider lists for the account. Used at startup to verify
+        the configured model exists. Being listed does NOT prove the account can
+        call it (see probe())."""
+        raise NotImplementedError
+
+    def probe(self) -> Usage:
+        """Send one minimal completion (1 output token, no tools) and return its
+        usage. Proves the account can actually call the configured model: models
+        can be listed yet unpayable (HTTP 402) or uncallable (HTTP 404). Any HTTP
+        success counts, even an empty or truncated reply. Raises ProviderError."""
         raise NotImplementedError

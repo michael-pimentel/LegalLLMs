@@ -184,10 +184,9 @@ class ResilientProvider(BaseLLMProvider):
             assert error is not None
             self._last_error = error
             self._saw_busy = self._saw_busy or error.kind == "busy"
-            if error.kind in {"auth", "not_found", "billing"}:
-                self.registry.mark_invalid(handle.id, f"runtime {error.kind} error (HTTP {error.status}): {error.body}")
-            elif error.kind == "busy":
-                self.registry.record_failure(handle.id)
+            # auth / billing / not_found -> disabled until restart; busy -> short cooldown
+            # (never disabled, never probed); bad_request -> nothing (the request was wrong).
+            self.registry.report_runtime_failure(handle.id, error)
 
             if not error.failover_eligible:
                 raise ProviderUnavailable(

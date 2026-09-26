@@ -117,6 +117,25 @@ class AnthropicProvider(BaseLLMProvider):
         except (anthropic.APIStatusError, anthropic.APIConnectionError) as exc:
             raise self._map_error(exc) from exc
 
+    def probe(self) -> Usage:
+        """One 1-token message, no tools, no system prompt, no thinking/effort config
+        (some models reject an explicit thinking setting). A reply truncated at
+        max_tokens is still a success: it proves the key, billing and model work."""
+        anthropic = self._anthropic
+        try:
+            response = self._client.messages.create(
+                model=self.model,
+                max_tokens=1,
+                messages=[{"role": "user", "content": "ping"}],
+            )
+        except (anthropic.APIStatusError, anthropic.APIConnectionError) as exc:
+            raise self._map_error(exc) from exc
+        raw_usage = getattr(response, "usage", None)
+        return Usage(
+            input_tokens=int(getattr(raw_usage, "input_tokens", 0) or 0),
+            output_tokens=int(getattr(raw_usage, "output_tokens", 0) or 0),
+        )
+
     def complete(
         self,
         messages: list[dict[str, Any]],

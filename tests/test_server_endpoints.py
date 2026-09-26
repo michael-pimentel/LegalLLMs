@@ -560,7 +560,16 @@ def test_health_is_ok_when_everything_works(client) -> None:
 
     assert res.status_code == 200
     assert res.json()["status"] == "ok"
-    assert res.json()["checks"] == {"database": "ok", "chroma": "ok", "embedder": "ok", "provider": "ok"}
+    assert res.json()["checks"] == {
+        "database": "ok", "chroma": "ok", "embedder": "ok", "sample_provider": "ok", "paid_provider": "ok",
+    }
+    assert {p["id"]: (p["role"], p["tier"], p["state"]) for p in res.json()["providers"]} == {
+        "anthropic": ("primary", "paid", "ok"),
+        "openai": ("fallback", "paid", "ok"),
+        "groq": ("sample", "free", "ok"),
+        "nvidia": ("sample", "free", "ok"),
+        "cerebras": ("sample", "free", "ok"),
+    }
 
 
 def test_health_fails_when_no_paid_provider_has_a_verified_model(client, monkeypatch) -> None:
@@ -572,8 +581,38 @@ def test_health_fails_when_no_paid_provider_has_a_verified_model(client, monkeyp
     res = client.get("/api/health")
 
     assert res.status_code == 503
-    assert res.json()["status"] == "unhealthy" and res.json()["checks"]["provider"] == "fail"
-    assert res.json()["checks"]["database"] == "ok"
+    assert res.json()["status"] == "unhealthy" and res.json()["checks"]["paid_provider"] == "fail"
+    assert res.json()["checks"]["database"] == "ok" and res.json()["checks"]["sample_provider"] == "ok"
+
+
+def test_health_fails_when_no_sample_provider_validates_even_with_a_healthy_paid_provider(client, monkeypatch) -> None:
+    stubs = make_stubs()
+    stubs["groq"].probe_error = failure("billing", 402, "Payment required")
+    stubs["nvidia"].served = set()
+    stubs["cerebras"].probe_error = busy(503, "Service temporarily overloaded")
+    _install(monkeypatch, stubs)
+
+    res = client.get("/api/health")
+
+    assert res.status_code == 503
+    assert res.json()["checks"]["sample_provider"] == "fail" and res.json()["checks"]["paid_provider"] == "ok"
+
+
+def test_health_shows_each_providers_state_and_a_public_reason(client, monkeypatch) -> None:
+    stubs = make_stubs()
+    stubs["cerebras"].probe_error = failure("billing", 402, '{"message":"Payment required to access this resource. Visit your billing tab."}')
+    stubs["nvidia"].probe_error = busy(503, "Service temporarily overloaded")
+    stubs["openai"].list_error = failure("auth", 401, "Incorrect API key provided: sk-proj-abcdef123456")
+    _install(monkeypatch, stubs)
+
+    providers = {p["id"]: p for p in client.get("/api/health").json()["providers"]}
+
+    assert providers["cerebras"]["state"] == "disabled"
+    assert providers["cerebras"]["reason"] == "billing / payment required (HTTP 402) during probe; disabled until restart"
+    assert providers["nvidia"]["state"] == "retrying"
+    assert providers["nvidia"]["reason"].startswith("temporarily unavailable (HTTP 503) during probe; next probe in ")
+    assert providers["openai"]["state"] == "disabled" and "authentication rejected (HTTP 401)" in providers["openai"]["reason"]
+    assert providers["groq"]["state"] == "ok" and providers["anthropic"]["state"] == "ok"
 
 
 def test_health_stays_green_with_one_valid_paid_provider(client, monkeypatch) -> None:
@@ -624,10 +663,21 @@ def test_health_fails_when_the_database_is_unreachable(client, monkeypatch) -> N
     assert res.status_code == 503 and res.json()["checks"]["database"] == "fail"
 
 
-def test_health_does_not_leak_provider_names_models_or_keys(client) -> None:
+def test_health_never_exposes_upstream_bodies_model_ids_or_keys(client, monkeypatch) -> None:
+    """Health is unauthenticated: it may name providers and their state, but the upstream
+    error body, the configured model ids, and anything from the environment stay in the log."""
+    stubs = make_stubs()
+    stubs["openai"].list_error = failure("auth", 401, "Incorrect API key provided: sk-proj-abcdef123456. UPSTREAM-BODY-MARKER")
+    stubs["cerebras"].probe_error = failure("billing", 402, "UPSTREAM-BODY-MARKER payment required")
+    _install(monkeypatch, stubs)
+
     text = client.get("/api/health").text
 
-    assert "claude" not in text and "anthropic" not in text and "k-anthropic" not in text
+    assert "UPSTREAM-BODY-MARKER" not in text and "sk-proj" not in text
+    for model in ("claude-test", "gpt-test", "groq-test", "nvidia-test", "cerebras-test"):
+        assert model not in text
+    for key in ("k-anthropic", "k-openai", "k-groq", "k-nvidia", "k-cerebras"):
+        assert key not in text
 
 
 def test_providers_endpoint_lists_only_the_paid_routes(client) -> None:

@@ -22,6 +22,7 @@ import os
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Mapping
@@ -273,6 +274,36 @@ def load_routing_config(env: Mapping[str, str] | None = None) -> RoutingConfig:
 
 # --- registry ------------------------------------------------------------------
 
+# Re-probe schedule for a provider whose validation failed with a TRANSIENT error
+# (429 / 5xx / timeout / "overloaded"): 1m, 5m, 15m, then hourly. A successful probe
+# resets it. Deliberately slow: each probe is a real request, and free tiers have
+# small daily request quotas.
+REPROBE_BACKOFF_SECONDS: tuple[float, ...] = (60.0, 300.0, 900.0, 3600.0)
+
+STATE_UNKNOWN = "unknown"    # not validated yet (startup)
+STATE_OK = "ok"              # model listed AND the 1-token probe succeeded: routable
+STATE_RETRYING = "retrying"  # transient failure: not routable, re-probed on the backoff schedule
+STATE_DISABLED = "disabled"  # permanent failure: not routable, never re-probed, until restart
+
+# ProviderError.kind -> disable category. Everything except "transient" is permanent:
+# a bad key, no billing, a model the account can't call, or a request the provider
+# rejects outright won't fix itself by waiting.
+_CATEGORY_BY_KIND = {
+    "auth": "auth",
+    "billing": "billing",
+    "not_found": "not_found",
+    "bad_request": "rejected",
+    "busy": "transient",
+}
+_PUBLIC_LABELS = {
+    "config": "misconfigured",
+    "auth": "authentication rejected",
+    "billing": "billing / payment required",
+    "not_found": "model not callable by this account",
+    "rejected": "request rejected by the provider",
+}
+
+
 @dataclass(frozen=True)
 class ProviderHandle:
     id: str
@@ -283,11 +314,18 @@ class ProviderHandle:
     settings: ProviderSettings
 
 
-@dataclass
+@dataclass(frozen=True)
 class ProviderStatus:
-    state: str  # "ok" | "unknown" (not yet verified) | "disabled"
+    state: str
+    # Public reason: safe for the unauthenticated /api/health (no upstream error
+    # bodies, no model ids, no secrets).
     reason: str = ""
+    # Diagnostic detail: may quote the upstream error body. Logs only, never served.
+    detail: str = ""
+    category: str = ""  # ok | config | auth | billing | not_found | rejected | transient
     checked_at: float = 0.0
+    next_probe_at: float | None = None
+    failures: int = 0  # consecutive transient validation failures (the backoff step)
 
 
 def model_is_served(model: str, served: set[str]) -> bool:
@@ -300,8 +338,16 @@ def model_is_served(model: str, served: set[str]) -> bool:
 
 
 class ProviderRegistry:
-    """Builds the configured providers, verifies each one's model is actually
-    served, and answers "which providers may see this data class right now?"."""
+    """Builds the configured providers, validates them, and answers "which providers
+    may see this data class right now?".
+
+    Validation = the configured model is LISTED by the provider AND one 1-token probe
+    call SUCCEEDS. Listing alone isn't enough: accounts can list models they can't
+    pay for (Cerebras returns 402) or can't call (NVIDIA returns 404).
+
+    Probes happen only at startup and when re-enabling a transiently-failed provider.
+    Nothing polls healthy providers, and permanent failures are never re-probed.
+    """
 
     def __init__(
         self,
@@ -322,7 +368,7 @@ class ProviderRegistry:
         self._lock = threading.RLock()
         self._handles: dict[str, ProviderHandle] = {}
         self._status: dict[str, ProviderStatus] = {
-            pid: ProviderStatus("unknown", "not validated yet") for pid in self.referenced_ids()
+            pid: ProviderStatus(STATE_UNKNOWN, "not validated yet") for pid in self.referenced_ids()
         }
         self._cooldown_until: dict[str, float] = {}
         self._stop = threading.Event()
@@ -337,9 +383,16 @@ class ProviderRegistry:
                 ids.append(pid)
         return ids
 
+    def role(self, pid: str) -> str:
+        if pid == self.config.primary:
+            return "primary"
+        if pid == self.config.fallback:
+            return "fallback"
+        return "sample" if pid in self.config.sample else "unused"
+
     def status(self, pid: str) -> ProviderStatus:
         with self._lock:
-            return self._status.get(pid, ProviderStatus("disabled", "not configured"))
+            return self._status.get(pid, ProviderStatus(STATE_DISABLED, "not configured", category="config"))
 
     def describe(self) -> str:
         parts = []
@@ -350,64 +403,100 @@ class ProviderRegistry:
             parts.append(f"sample={pid}[{self.status(pid).state}]")
         return ", ".join(parts) or "no providers configured"
 
-    def valid_paid_count(self) -> int:
-        """Paid providers (primary/fallback) whose model was verified as served."""
+    def _count_ok(self, pids) -> int:
         with self._lock:
             return sum(
-                1 for pid in (self.config.primary, self.config.fallback)
-                if pid and pid in self._handles and self._status[pid].state == "ok"
+                1 for pid in pids
+                if pid and pid in self._handles and self._status.get(pid, ProviderStatus(STATE_UNKNOWN)).state == STATE_OK
             )
+
+    def valid_paid_count(self) -> int:
+        """Paid providers (primary/fallback) that passed validation."""
+        return self._count_ok((self.config.primary, self.config.fallback))
+
+    def valid_sample_count(self) -> int:
+        """Free sample providers that passed validation."""
+        return self._count_ok(self.config.sample)
+
+    def snapshot(self) -> list[dict]:
+        """Per-provider state and public reason, for /api/health. Never includes the
+        diagnostic detail (upstream bodies), model ids, or anything from the env."""
+        now = self._clock()
+        out = []
+        for pid in self.referenced_ids():
+            status = self.status(pid)
+            reason = status.reason
+            if status.state == STATE_RETRYING and status.next_probe_at is not None:
+                reason = f"{reason}; next probe in {max(0, int(status.next_probe_at - now))}s"
+            out.append({"id": pid, "role": self.role(pid), "tier": SPECS[pid].tier, "state": status.state, "reason": reason})
+        return out
 
     # -- validation
 
     def validate_all(self) -> None:
         for error in self.config.errors:
             logger.error("PROVIDER CONFIG ERROR: %s", error)
-        for pid in self.referenced_ids():
-            self.validate(pid)
+        ids = self.referenced_ids()
+        if ids:
+            # Independent network round-trips: validate concurrently so startup (and the
+            # platform's first health check) isn't the sum of every provider's latency.
+            with ThreadPoolExecutor(max_workers=len(ids), thread_name_prefix="provider-validate") as pool:
+                list(pool.map(self._validate_safely, ids))
         logger.info("provider routing: %s", self.describe())
-        if not self.routable_handles(DataClass.SAMPLE):
+        if self.valid_sample_count() == 0:
             logger.warning(
-                "SAMPLE FLOW UNAVAILABLE: no usable free provider (%s). The sample contract will report "
-                "'temporarily unavailable'; it never falls back to the paid providers.",
+                "SAMPLE FLOW UNAVAILABLE: no free provider validated (%s). The sample contract reports "
+                "'temporarily unavailable' (it never falls back to the paid providers) until one does.",
                 ", ".join(self.config.sample) or "none configured",
             )
         if self.valid_paid_count() == 0:
             logger.error("NO VALID PAID PROVIDER: uploaded-document questions cannot be answered until this is fixed")
 
     def validate(self, pid: str) -> ProviderStatus:
+        """List models, confirm the configured one is there, then send exactly ONE
+        1-token probe. The probe is never retried within a validation: a transient
+        failure schedules the next attempt on the backoff schedule instead."""
         spec = SPECS[pid]
-        log_level = logging.ERROR if spec.tier == TIER_PAID else logging.WARNING
         try:
             settings = load_settings(spec, self._env)
             provider = self._factory(spec, settings)
         except (ConfigError, ValueError) as exc:
-            return self._set(pid, "disabled", f"misconfigured: {exc}", log_level)
+            return self._disable(pid, "config", f"misconfigured: {exc}", f"misconfigured: {exc}")
 
-        handle = ProviderHandle(pid, spec.vendor, spec.tier, settings.model, provider, settings)
+        with self._lock:
+            # Routability is decided by state, not by the presence of a handle.
+            self._handles[pid] = ProviderHandle(pid, spec.vendor, spec.tier, settings.model, provider, settings)
+
         try:
             served = self._list_models_with_retries(provider)
         except ProviderError as exc:
-            with self._lock:
-                self._handles[pid] = handle
-            if exc.kind in {"auth", "billing"}:
-                return self._set(pid, "disabled", f"model list rejected (HTTP {exc.status}, {exc.kind}): {exc.body}", log_level)
-            return self._set(pid, "unknown", f"could not verify the model list ({exc.kind}, HTTP {exc.status}): {exc.body}", logging.WARNING)
+            return self._validation_failure(pid, exc, stage="model list")
 
         if not model_is_served(settings.model, served):
-            sample = ", ".join(sorted(served)[:8])
-            with self._lock:
-                self._handles.pop(pid, None)
-            return self._set(
-                pid, "disabled",
+            examples = ", ".join(sorted(served)[:8])
+            return self._disable(
+                pid, "not_found",
+                "configured model is not served by this provider",
                 f"configured model {settings.model!r} is not served by this account "
-                f"({len(served)} models listed, e.g. {sample})", log_level,
+                f"({len(served)} models listed, e.g. {examples})",
             )
-        with self._lock:
-            self._handles[pid] = handle
-        return self._set(pid, "ok", f"model {settings.model!r} verified", logging.INFO)
+
+        try:
+            provider.probe()
+        except ProviderError as exc:
+            return self._validation_failure(pid, exc, stage="probe")
+        return self._mark_ok(pid, f"model {settings.model!r} listed and 1-token probe succeeded")
+
+    def _validate_safely(self, pid: str) -> None:
+        try:
+            self.validate(pid)
+        except Exception as exc:  # noqa: BLE001 - one provider's bug must not stop the others
+            logger.exception("provider validation crashed provider=%s", pid)
+            self._retry_later(pid, "validation error", f"validation crashed: {type(exc).__name__}: {exc}")
 
     def _list_models_with_retries(self, provider: BaseLLMProvider, attempts: int = 3) -> set[str]:
+        """Listing is free (not a completion), so a transient failure here gets a few
+        quick retries before counting as a failed validation."""
         for attempt in range(attempts):
             try:
                 return provider.list_models()
@@ -417,27 +506,78 @@ class ProviderRegistry:
                 self._sleep(min(1.0 * 2**attempt, 4.0))
         raise AssertionError("unreachable")  # pragma: no cover
 
-    def _set(self, pid: str, state: str, reason: str, level: int) -> ProviderStatus:
-        status = ProviderStatus(state, reason, self._clock())
+    def _validation_failure(self, pid: str, exc: ProviderError, *, stage: str) -> ProviderStatus:
+        category = _CATEGORY_BY_KIND.get(exc.kind, "rejected")
+        http = f"HTTP {exc.status}" if exc.status is not None else "timeout/network error"
+        detail = f"{stage} failed ({http}, {exc.kind}): {exc.body or exc}"
+        if category == "transient":
+            return self._retry_later(pid, f"temporarily unavailable ({http}) during {stage}", detail)
+        return self._disable(pid, category, f"{_PUBLIC_LABELS[category]} ({http}) during {stage}", detail)
+
+    # -- state transitions
+
+    def _disable(self, pid: str, category: str, public: str, detail: str) -> ProviderStatus:
         with self._lock:
             previous = self._status.get(pid)
+            status = ProviderStatus(
+                STATE_DISABLED, f"{public}; disabled until restart", detail, category, self._clock(), None,
+                previous.failures if previous else 0,
+            )
             self._status[pid] = status
-        if state == "disabled":
-            logger.log(level, "PROVIDER DISABLED provider=%s: %s", pid, reason)
-        elif state == "unknown":
-            logger.log(level, "PROVIDER UNVERIFIED provider=%s: %s", pid, reason)
-        elif previous is None or previous.state != "ok":
-            logger.log(level, "provider ready provider=%s: %s", pid, reason)
+        if previous is None or previous.state != STATE_DISABLED:
+            # Exactly one WARNING: a permanent failure is never re-probed, so after
+            # this line the provider stays quiet until the process restarts.
+            logger.warning("PROVIDER DISABLED until restart: provider=%s reason=%s: %s", pid, category, detail)
         return status
 
-    # -- runtime health (fed by ResilientProvider)
-
-    def mark_invalid(self, pid: str, reason: str) -> None:
-        self._set(pid, "disabled", reason, logging.ERROR)
-
-    def record_failure(self, pid: str) -> None:
+    def _retry_later(self, pid: str, public: str, detail: str) -> ProviderStatus:
+        now = self._clock()
         with self._lock:
-            self._cooldown_until[pid] = self._clock() + self._cooldown_seconds
+            previous = self._status.get(pid)
+            failures = (previous.failures if previous is not None and previous.state == STATE_RETRYING else 0) + 1
+            delay = REPROBE_BACKOFF_SECONDS[min(failures, len(REPROBE_BACKOFF_SECONDS)) - 1]
+            status = ProviderStatus(STATE_RETRYING, public, detail, "transient", now, now + delay, failures)
+            self._status[pid] = status
+        logger.warning(
+            "PROVIDER UNAVAILABLE provider=%s (transient, failed validation #%d): %s; next probe in %ds",
+            pid, failures, detail, int(delay),
+        )
+        return status
+
+    def _mark_ok(self, pid: str, detail: str) -> ProviderStatus:
+        with self._lock:
+            previous = self._status.get(pid)
+            status = ProviderStatus(STATE_OK, "validated: model listed and probe succeeded", detail, "ok", self._clock(), None, 0)
+            self._status[pid] = status
+        if previous is None or previous.state != STATE_OK:
+            recovered = f" (recovered after {previous.failures} failed validation(s))" if previous and previous.failures else ""
+            logger.info("provider ready provider=%s: %s%s", pid, detail, recovered)
+        return status
+
+    # -- runtime feedback (from ResilientProvider)
+
+    def report_runtime_failure(self, pid: str, error: ProviderError) -> None:
+        """A real request to `pid` failed for good (after its retries).
+
+        - auth / billing / not_found: the account can't use this provider, so it is
+          disabled until restart (one WARNING, then quiet). This is what ends the old
+          "the model list says ok, every request says 402" flapping.
+        - busy (429 / 5xx / timeout): NOT disabled and NOT probed. The provider only
+          goes to the back of the failover order for a short cooldown, so one
+          rate-limit blip can't take the only paid provider out for minutes.
+        - bad_request: the request itself was wrong; the provider is fine.
+        """
+        if error.kind == "busy":
+            with self._lock:
+                self._cooldown_until[pid] = self._clock() + self._cooldown_seconds
+            return
+        category = _CATEGORY_BY_KIND.get(error.kind)
+        if category in {"auth", "billing", "not_found"}:
+            http = f"HTTP {error.status}" if error.status is not None else "no status"
+            self._disable(
+                pid, category, f"{_PUBLIC_LABELS[category]} ({http}) at runtime",
+                f"runtime request failed ({http}, {error.kind}): {error.body or error}",
+            )
 
     def record_success(self, pid: str) -> None:
         with self._lock:
@@ -455,12 +595,12 @@ class ProviderRegistry:
         with self._lock:
             handle = self._handles.get(pid)
             status = self._status.get(pid)
-        if handle is None or status is None or status.state == "disabled":
+        if handle is None or status is None or status.state != STATE_OK:
             return None
         return handle
 
     def routable_handles(self, data_class: DataClass) -> list[ProviderHandle]:
-        """Ordered providers allowed to serve `data_class` right now.
+        """Ordered providers allowed to serve `data_class` right now (validated ones only).
 
         USER data: the paid primary, then the paid fallback. SAMPLE data: the free
         sample providers in their configured order. The two never mix — an empty
@@ -483,25 +623,36 @@ class ProviderRegistry:
         s = handle.settings
         return usage.input_tokens / 1e6 * s.price_input_per_mtok + usage.output_tokens / 1e6 * s.price_output_per_mtok
 
-    # -- background re-validation (models get retired while the app runs)
+    # -- background re-probing (the ONLY background provider activity)
 
-    def start_background_revalidation(self, *, ok_interval: float = 900.0, bad_interval: float = 60.0) -> None:
+    def reprobe_due(self) -> list[str]:
+        """Re-validate every RETRYING provider whose backoff timer has expired.
+        Healthy providers are never re-probed and permanently disabled ones never come
+        back without a restart: free-tier daily request limits can't absorb polling."""
+        now = self._clock()
+        with self._lock:
+            due = [
+                pid for pid in self.referenced_ids()
+                if (s := self._status.get(pid)) is not None
+                and s.state == STATE_RETRYING and s.next_probe_at is not None and s.next_probe_at <= now
+            ]
+        for pid in due:
+            self._validate_safely(pid)
+        return due
+
+    def start_background_reprobing(self, poll_seconds: float = 5.0) -> None:
         if self._thread and self._thread.is_alive():
             return
 
         def loop() -> None:
-            while not self._stop.wait(15.0):
-                for pid in self.referenced_ids():
-                    status = self.status(pid)
-                    interval = ok_interval if status.state == "ok" else bad_interval
-                    if self._clock() - status.checked_at >= interval:
-                        try:
-                            self.validate(pid)
-                        except Exception:  # noqa: BLE001 - never let the checker thread die
-                            logger.exception("provider re-validation crashed provider=%s", pid)
+            while not self._stop.wait(poll_seconds):
+                try:
+                    self.reprobe_due()
+                except Exception:  # noqa: BLE001 - never let the re-probe thread die
+                    logger.exception("provider re-probe loop failed; continuing")
 
-        self._thread = threading.Thread(target=loop, name="provider-revalidation", daemon=True)
+        self._thread = threading.Thread(target=loop, name="provider-reprobe", daemon=True)
         self._thread.start()
 
-    def stop_background_revalidation(self) -> None:
+    def stop_background_reprobing(self) -> None:
         self._stop.set()
