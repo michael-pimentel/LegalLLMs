@@ -1,0 +1,132 @@
+# CLAUDE.md — LegalLLMs
+
+Multi-tenant contract Q&A for small businesses. Users upload contracts (PDF/DOCX/TXT)
+or load a bundled sample, then ask questions; an agent loop retrieves chunks from
+Chroma, may call two tools, and answers with validated citations. FastAPI + a static
+frontend; SQLite (accounts, sessions, usage) and Chroma live on one disk.
+`AUDIT.md` is the source of truth for known gaps.
+
+## Layout
+- `server.py` — routes, `/api/chat` orchestration, `/api/health`, `ApiError` error codes
+- `auth.py` — users + bearer sessions (SQLite at `AUTH_DB_PATH`)
+- `usage.py` — per-user daily token budget + global daily spend cap (same SQLite file)
+- `agent/` — `loop.py` (retrieve → tools → answer, caps, citations, abstention),
+  `prompts.py`, `logging.py` (JSONL request/decision log)
+- `ingest/` — `parse_documents.py`, `chunking.py`, `embed_store.py` (`ChromaIngestor`, hybrid RRF)
+- `providers/` — `base.py` (`ProviderError` kinds, `Usage`, error-body scrubbing),
+  `openai_compatible_provider.py`, `anthropic_provider.py`, `ollama_provider.py`,
+  `rate_limiter.py`, `registry.py` (routing policy + validation), `resilient.py`
+  (retry, failover, metering)
+- `tools/` — tool specs and the owner-scoped `ToolExecutor`
+- `static/` — `index.html`, `app.js`, `style.css`
+- `tests/` — pytest; `tests/_stubs.py` has `StubProvider`, `make_registry`, `FakeClock`
+
+## Rule 1 (highest severity): tenant isolation
+A cross-tenant leak is the worst possible bug in this product. Every read of user data
+is scoped to the authenticated owner.
+- `owner` comes only from `auth.get_current_user` (the bearer token), never from a
+  request body, path or query string.
+- Every Chroma `get`/`query` passes `where={"owner": owner}`; chunk ids are prefixed
+  `owner:`. `get_chunk(id, owner)` must return None for another owner's id.
+- Files live under `DATA_FOLDER/<owner>/`; always reduce user filenames to `Path(name).name`.
+- Tools run through `ToolExecutor(ingestor, owner)`; citations are validated with
+  `get_chunk(id, owner)` before they're returned.
+- New endpoint, query or tool => add an isolation test (see `tests/test_embed_store.py`,
+  `tests/test_server_endpoints.py`).
+
+## Rule 2: data-routing policy (`providers/registry.py`)
+- Uploaded documents (`DataClass.USER`): paid providers only — `PRIMARY_PROVIDER`, then
+  `FALLBACK_PROVIDER` (`anthropic` | `openai` | `deepseek`, two different vendors).
+- Bundled sample (`DataClass.SAMPLE`): free providers only — `SAMPLE_PROVIDERS`
+  (default `groq,nvidia,cerebras`, tried in order). The sample NEVER falls back to paid
+  providers; if none is usable the API returns 503 `sample_unavailable`.
+- A request is SAMPLE class only when every chunk the owner has carries metadata
+  `bundled=True`, which only `/api/sample-contract` sets. Never infer it from a filename.
+- Enforced twice: `routable_handles()` offers only compliant providers, and
+  `check_policy()` is re-asserted on every call in `ResilientProvider`. The web path must
+  go through `ProviderRouter`; `create_provider()` is for the CLI and smoke scripts only.
+- The client cannot pick the provider or model; the server ignores both fields.
+
+## sample_only notice
+`/api/documents`, `/api/upload` and `/api/sample-contract` return `sample_only` (same rule
+as routing). While it's true, the UI shows "This demo uses free third-party AI providers
+— don't enter confidential information here." above the chat input. Known gap: a
+sample-only user's typed question still goes to the free providers.
+
+## Cost controls (`usage.py`)
+- `USER_DAILY_TOKEN_BUDGET` (tokens/user/UTC day) -> 429 `daily_budget`.
+- `GLOBAL_DAILY_SPEND_CAP_USD` (USD per UTC DAY, paid calls only) -> 503 `at_capacity`.
+  Per day, not per month: a $20/month budget is about 0.65.
+- Stored in the `usage_daily` table, so limits survive restarts. In-flight reservations
+  are held in memory; always `settle()` in a `finally`. Failed calls are not charged.
+- Paid providers must set `<P>_PRICE_INPUT_PER_MTOK` / `<P>_PRICE_OUTPUT_PER_MTOK` or they
+  are disabled. Every call carries an output cap (`MAX_OUTPUT_TOKENS`);
+  `REQUEST_TOKEN_CEILING` stops one question's tool loop.
+
+## Provider validation and health
+- Valid = the model is listed AND one 1-token probe succeeds. Probes run at startup and
+  when re-enabling a transiently failed provider, never on a timer.
+- 401/402/403, 404, model not listed, missing config -> disabled until restart (one
+  WARNING, then quiet). 429/5xx/timeout/"overloaded" -> re-probed after 1m, 5m, 15m, then
+  hourly; a success resets the schedule. Nothing polls healthy providers.
+- At runtime: auth/billing/404 -> disabled until restart; 429/5xx after retries -> 30s
+  cooldown only (moved to the back of the chain, not disabled).
+- `/api/health` is 200 only when DB, Chroma and the embedder are OK AND at least one
+  sample provider AND one paid provider validated. Its `providers` list shows state and
+  a public reason. `ProviderStatus.reason` is public; `.detail` (upstream error body)
+  goes to the log only. Health is unauthenticated: never add model ids, bodies or env.
+
+## Provider quirks
+- No default model ids anywhere: `<PROVIDER>_MODEL` is required (ids get retired).
+- Listed != callable. Cerebras without billing lists models but answers 402; NVIDIA
+  lists models that 404 ("Function ... Not found for account"). Hence the probe.
+- Cerebras and OpenAI take `max_completion_tokens` (for Cerebras `max_tokens` is an
+  alias; never send both). The others take `max_tokens`.
+- Ollama must use `/api/chat`: `/api/generate` silently ignores `tools`. Dev/CLI only;
+  never routable.
+- Reasoning models (gpt-oss-120b, nemotron) may return empty content at a small cap;
+  a probe succeeds on any 2xx with `choices`.
+- Anthropic SDK runs with `max_retries=0`; retries and failover live in `resilient.py`.
+  A console spend limit or low credit is a billing error -> disabled until restart.
+- Groq free-tier TPM is per model (gpt-oss-120b: 8000); set `GROQ_TOKENS_PER_MINUTE`.
+  The local limiter fails fast (<=5s) so requests fail over instead of sleeping.
+- Gemini's OpenAI-compatible model ids come back prefixed `models/`.
+
+## Privacy and secrets
+- Never log question, answer or document text. The request log (`AGENT_LOG_PATH` JSONL
+  plus a `chat_request` log line) holds owner id, provider, model, tokens, estimated
+  cost, latency and status only.
+- Upstream error bodies are logged after `clean_error_body()` (truncated, key-shaped
+  tokens scrubbed); request payloads never are.
+- Never print or commit keys. `.env` is git-ignored; check key presence by length only.
+
+## Commands
+- Setup (Windows): `python -m venv .venv`, `.venv\Scripts\activate`,
+  `pip install -r requirements-dev.txt` (prod pins + pytest; the prod image uses
+  `requirements.txt`). Until the Docker commit lands: `pip install -r requirements.txt`.
+- Tests: `pytest` (~60s; `pytest.ini` sets `pythonpath=.` and `testpaths=tests`).
+  One file: `pytest tests/test_provider_validation.py -q`.
+- Tests must never touch `./auth.db`, `./chroma_db` or `./logs`: point
+  `AUTH_DB_PATH` / `CHROMA_PERSIST_DIR` / `DATA_FOLDER` / `AGENT_LOG_PATH` at a temp dir
+  before importing `server` (see the header of `tests/test_server_endpoints.py`).
+- Run: `python server.py` (PORT, default 8000). CLI: `python main.py` (needs
+  `MODEL_PROVIDER` and that provider's `_MODEL`).
+- Manual live scripts (need keys, may cost money, not collected by pytest):
+  `tests/smoke_*.py`. `tests/cross_provider_eval.py` is broken (`AgentLoop` now requires
+  `owner=`).
+- Shell: Windows with Git Bash and PowerShell. Scripts that run in Linux (`*.sh`,
+  `Dockerfile`) must stay LF.
+
+## Phase status (Sprint 1, as of 2026-09-26)
+- Done: Phase 2 — routing, validation, retry/failover, cost caps, answer bounds
+  (commits b635b45..61db0d0). Phase 0.5 — listed + probe validation, disable
+  classification, backoff re-probing, health detail.
+- Next: Phase 0.6 — real Docker build, then commit the Docker files (`Dockerfile`,
+  `docker-entrypoint.sh`, requirements split, `.dockerignore`, `.gitattributes`), which
+  stay uncommitted until a build passes. Phase 3 — frontend innerHTML sinks, opt-in
+  X-Forwarded-For trust, CSP and security headers, no /docs in production, auth on
+  `/api/providers`, untrusted-chunk framing. Phase 4 — tests, `render.yaml`, `DEPLOY.md`.
+  Phase 5 — deploy and verify.
+- Still open from AUDIT.md: no OCR, DOCX tables dropped, stale chunks on re-upload,
+  filename-stem collisions, strict UTF-8 .txt, no document/account deletion, no
+  password reset, backups not scripted.
