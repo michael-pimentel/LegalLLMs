@@ -171,3 +171,45 @@ def test_from_env_reads_the_limits_and_falls_back_on_garbage(tmp_path, monkeypat
 
     assert lim.user_daily_token_budget == 1234
     assert lim.global_daily_spend_cap_usd == 20.0  # documented default
+
+
+# --- the $0.65/day pilot cap ---------------------------------------------------------------------
+
+def test_the_daily_cap_stops_calls_at_exactly_65_cents(db) -> None:
+    """Five $0.13 calls (100k input + 6k output tokens at Haiku's $1/$5 per MTok) spend
+    exactly $0.65; the sixth is refused before it reaches a model."""
+    lim = limiter(db, budget=10**9, cap=0.65)
+    haiku_call = record(100_000, 6_000, cost=100_000 / 1e6 * 1.0 + 6_000 / 1e6 * 5.0)
+
+    for _ in range(5):
+        lim.settle(lim.reserve("alice"), [haiku_call])
+
+    assert lim.snapshot("alice")["global_spend_usd"] == pytest.approx(0.65)
+    with pytest.raises(AtCapacity):
+        lim.reserve("bob")
+
+
+@pytest.mark.parametrize("per_call,calls", [(0.0065, 100), (0.0325, 20), (0.065, 10)])
+def test_a_float_total_a_hair_under_the_cap_still_counts_as_reaching_it(db, per_call, calls) -> None:
+    """Settled one request at a time (as in production), SQLite's running total for
+    100 x $0.0065 — a typical Haiku question — ends at 0.6499999999999992. Compared in
+    whole micro-dollars it reaches the cap, so request 101 doesn't slip through."""
+    from contextlib import closing
+
+    lim = limiter(db, budget=10**12, cap=0.65)
+    for _ in range(calls):
+        lim.settle(lim.reserve("alice"), [record(1, 1, cost=per_call)])
+
+    with closing(lim._connect()) as conn:
+        raw_total = lim._global_spend(conn, "2026-01-01")  # snapshot() rounds, so read the raw sum
+    assert raw_total < 0.65  # the float total really is under...
+    with pytest.raises(AtCapacity):
+        lim.reserve("bob")  # ...but the cap holds
+
+
+def test_the_pilot_limits_are_read_from_the_environment(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "auth.db"))
+
+    lim = UsageLimiter.from_env({"GLOBAL_DAILY_SPEND_CAP_USD": "0.65", "USER_DAILY_TOKEN_BUDGET": "100000"})
+
+    assert (lim.global_daily_spend_cap_usd, lim.user_daily_token_budget) == (0.65, 100_000)

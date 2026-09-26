@@ -55,6 +55,13 @@ def _utc_today() -> str:
     return datetime.now(timezone.utc).date().isoformat()
 
 
+def _micro_usd(amount: float) -> int:
+    """Dollars -> whole micro-dollars. The cap is compared in integers because a
+    running float total can land a hair UNDER the cap (e.g. 1300 x $0.0005 sums to
+    0.64999999999998), which would let one extra call through."""
+    return round(amount * 1_000_000)
+
+
 class UsageLimiter:
     def __init__(
         self,
@@ -152,7 +159,7 @@ class UsageLimiter:
             reserve_cost = 0.0
             if counts_against_spend:
                 spent = self._global_spend(conn, day) + self._inflight_cost
-                if spent >= self.global_daily_spend_cap_usd:
+                if _micro_usd(spent) >= _micro_usd(self.global_daily_spend_cap_usd):
                     raise AtCapacity()
                 reserve_cost = min(self.reserve_cost_usd, self.global_daily_spend_cap_usd - spent)
 
