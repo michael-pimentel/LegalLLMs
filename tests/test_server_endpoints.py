@@ -823,3 +823,24 @@ def test_the_frontend_drives_the_notice_from_the_servers_sample_only_flag() -> N
 
     assert "sampleNotice.hidden = !sampleOnly" in js
     assert js.count("setSampleNotice(data.sample_only)") == 2  # on load and after upload / sample load
+
+
+def test_startup_warns_when_the_spend_cap_fallback_is_in_use(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(server, "usage_limiter", UsageLimiter.from_env({}))  # GLOBAL_DAILY_SPEND_CAP_USD missing
+
+    with caplog.at_level(logging.INFO, logger="legalllms"):
+        server._log_startup_config()
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "GLOBAL_DAILY_SPEND_CAP_USD is missing or invalid" in warnings[0].getMessage()
+    assert "$1.00/day" in warnings[0].getMessage()
+
+
+def test_startup_does_not_warn_when_the_spend_cap_is_set(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(server, "usage_limiter", UsageLimiter.from_env({"GLOBAL_DAILY_SPEND_CAP_USD": "0.65"}))
+
+    with caplog.at_level(logging.INFO, logger="legalllms"):
+        server._log_startup_config()
+
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]

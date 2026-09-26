@@ -170,7 +170,42 @@ def test_from_env_reads_the_limits_and_falls_back_on_garbage(tmp_path, monkeypat
     lim = UsageLimiter.from_env({"USER_DAILY_TOKEN_BUDGET": "1234", "GLOBAL_DAILY_SPEND_CAP_USD": "abc"})
 
     assert lim.user_daily_token_budget == 1234
-    assert lim.global_daily_spend_cap_usd == 20.0  # documented default
+    assert lim.global_daily_spend_cap_usd == 1.0  # the deliberately small fallback
+    assert lim.spend_cap_is_fallback is True
+
+
+@pytest.mark.parametrize("raw", [None, "", "   ", "abc", "nan", "inf", "-inf"])
+def test_a_missing_or_invalid_spend_cap_falls_back_to_one_dollar_and_says_so(tmp_path, monkeypatch, raw) -> None:
+    """A forgotten or mistyped variable must fail toward a tiny bill: $1/day, flagged so
+    startup can warn. nan/inf are rejected too (they'd crash the micro-dollar compare)."""
+    from usage import DEFAULT_GLOBAL_DAILY_SPEND_CAP_USD
+
+    monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "auth.db"))
+    env = {} if raw is None else {"GLOBAL_DAILY_SPEND_CAP_USD": raw}
+
+    lim = UsageLimiter.from_env(env)
+
+    assert DEFAULT_GLOBAL_DAILY_SPEND_CAP_USD == 1.0
+    assert lim.global_daily_spend_cap_usd == 1.0 and lim.spend_cap_is_fallback is True
+
+
+def test_an_explicit_spend_cap_is_not_flagged_as_the_fallback(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "auth.db"))
+
+    lim = UsageLimiter.from_env({"GLOBAL_DAILY_SPEND_CAP_USD": "0.65"})
+
+    assert lim.global_daily_spend_cap_usd == 0.65 and lim.spend_cap_is_fallback is False
+
+
+def test_the_fallback_cap_really_stops_spending_at_one_dollar(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "auth.db"))
+    lim = UsageLimiter.from_env({"USER_DAILY_TOKEN_BUDGET": str(10**9)})  # cap var missing
+
+    for _ in range(4):
+        lim.settle(lim.reserve("alice"), [record(1, 1, cost=0.25)])  # $1.00 spent
+
+    with pytest.raises(AtCapacity):
+        lim.reserve("bob")
 
 
 # --- the $0.65/day pilot cap ---------------------------------------------------------------------

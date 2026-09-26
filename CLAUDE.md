@@ -56,7 +56,8 @@ sample-only user's typed question still goes to the free providers.
 ## Cost controls (`usage.py`)
 - `USER_DAILY_TOKEN_BUDGET` (tokens/user/UTC day) -> 429 `daily_budget`.
 - `GLOBAL_DAILY_SPEND_CAP_USD` (USD per UTC DAY, paid calls only) -> 503 `at_capacity`.
-  Per day, not per month: a $20/month budget is about 0.65.
+  Per day, not per month: a $20/month budget is about 0.65. Missing/invalid -> $1/day
+  fallback plus a startup WARNING (fail toward a small bill).
 - Stored in the `usage_daily` table, so limits survive restarts. In-flight reservations
   are held in memory; always `settle()` in a `finally`. Failed calls are not charged.
 - Paid providers must set `<P>_PRICE_INPUT_PER_MTOK` / `<P>_PRICE_OUTPUT_PER_MTOK` or they

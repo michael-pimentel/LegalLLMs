@@ -78,6 +78,12 @@ def _log_startup_config() -> None:
         REQUEST_TOKEN_CEILING, os.getenv("MAX_OUTPUT_TOKENS", "2048"),
         MAX_TOOL_ITERATIONS, DEFAULT_DEADLINE_SECONDS, MAX_QUESTION_CHARS,
     )
+    if usage_limiter.spend_cap_is_fallback:
+        logger.warning(
+            "GLOBAL_DAILY_SPEND_CAP_USD is missing or invalid: using the fallback cap of $%.2f/day. "
+            "Set it explicitly to match your budget.",
+            usage_limiter.global_daily_spend_cap_usd,
+        )
 
 
 @asynccontextmanager

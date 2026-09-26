@@ -22,6 +22,7 @@ How it works
 from __future__ import annotations
 
 import logging
+import math
 import os
 import sqlite3
 import threading
@@ -62,6 +63,12 @@ def _micro_usd(amount: float) -> int:
     return round(amount * 1_000_000)
 
 
+# Used when GLOBAL_DAILY_SPEND_CAP_USD is missing or invalid. Deliberately small: a
+# forgotten or mistyped variable must fail toward a tiny bill, never a large one. The
+# server logs a WARNING at startup whenever this fallback is in effect.
+DEFAULT_GLOBAL_DAILY_SPEND_CAP_USD = 1.0
+
+
 class UsageLimiter:
     def __init__(
         self,
@@ -72,9 +79,13 @@ class UsageLimiter:
         reserve_cost_usd: float = 0.05,
         db_path: str | Path | None = None,
         today: Callable[[], str] = _utc_today,
+        spend_cap_is_fallback: bool = False,
     ) -> None:
         self.user_daily_token_budget = user_daily_token_budget
         self.global_daily_spend_cap_usd = global_daily_spend_cap_usd
+        # True when the cap above is DEFAULT_GLOBAL_DAILY_SPEND_CAP_USD because the env
+        # var was missing or invalid (reported at startup).
+        self.spend_cap_is_fallback = spend_cap_is_fallback
         self.reserve_tokens = reserve_tokens
         self.reserve_cost_usd = reserve_cost_usd
         self._db_path = db_path
@@ -89,16 +100,27 @@ class UsageLimiter:
         env = os.environ if env is None else env
 
         def num(name: str, default, cast):
+            """(value, used_default). Missing, blank, unparseable and non-finite
+            (nan/inf) values all fall back to `default`."""
             raw = env.get(name)
+            if raw is None or str(raw).strip() == "":
+                return default, True
             try:
-                return cast(raw) if raw not in (None, "") else default
+                value = cast(raw)
             except ValueError:
                 logger.error("%s=%r is not a number; using default %s", name, raw, default)
-                return default
+                return default, True
+            if not math.isfinite(value):  # nan/inf would break the micro-dollar comparison
+                logger.error("%s=%r is not a finite number; using default %s", name, raw, default)
+                return default, True
+            return value, False
 
+        budget, _ = num("USER_DAILY_TOKEN_BUDGET", 300_000, int)
+        cap, cap_is_fallback = num("GLOBAL_DAILY_SPEND_CAP_USD", DEFAULT_GLOBAL_DAILY_SPEND_CAP_USD, float)
         return cls(
-            user_daily_token_budget=num("USER_DAILY_TOKEN_BUDGET", 300_000, int),
-            global_daily_spend_cap_usd=num("GLOBAL_DAILY_SPEND_CAP_USD", 20.0, float),
+            user_daily_token_budget=budget,
+            global_daily_spend_cap_usd=cap,
+            spend_cap_is_fallback=cap_is_fallback,
         )
 
     # -- storage
