@@ -28,7 +28,7 @@ from enum import Enum
 from typing import Callable, Mapping
 
 from .anthropic_provider import AnthropicProvider
-from .base import BaseLLMProvider, ProviderError, Usage
+from .base import BaseLLMProvider, ProviderError, Usage, clean_error_body
 from .ollama_provider import OllamaProvider
 from .openai_compatible_provider import OpenAICompatibleProvider
 
@@ -450,7 +450,7 @@ class ProviderRegistry:
                 ", ".join(self.config.sample) or "none configured",
             )
         if self.valid_paid_count() == 0:
-            logger.error("NO VALID PAID PROVIDER: uploaded-document questions cannot be answered until this is fixed")
+            logger.error("UPLOADS UNAVAILABLE: no paid provider")
 
     def validate(self, pid: str) -> ProviderStatus:
         """List models, confirm the configured one is there, then send exactly ONE
@@ -509,7 +509,9 @@ class ProviderRegistry:
     def _validation_failure(self, pid: str, exc: ProviderError, *, stage: str) -> ProviderStatus:
         category = _CATEGORY_BY_KIND.get(exc.kind, "rejected")
         http = f"HTTP {exc.status}" if exc.status is not None else "timeout/network error"
-        detail = f"{stage} failed ({http}, {exc.kind}): {exc.body or exc}"
+        # Scrubbed again here (idempotent) so a provider that forgot to clean its body
+        # can never put a key-shaped token into the log.
+        detail = f"{stage} failed ({http}, {exc.kind}): {clean_error_body(exc.body or exc)}"
         if category == "transient":
             return self._retry_later(pid, f"temporarily unavailable ({http}) during {stage}", detail)
         return self._disable(pid, category, f"{_PUBLIC_LABELS[category]} ({http}) during {stage}", detail)
@@ -524,10 +526,19 @@ class ProviderRegistry:
                 previous.failures if previous else 0,
             )
             self._status[pid] = status
+            # Checked under the lock so exactly one thread sees the last working paid
+            # provider go down (e.g. a tripped spend limit mid-day).
+            uploads_just_lost = (
+                previous is not None and previous.state == STATE_OK
+                and pid in (self.config.primary, self.config.fallback)
+                and self.valid_paid_count() == 0
+            )
         if previous is None or previous.state != STATE_DISABLED:
             # Exactly one WARNING: a permanent failure is never re-probed, so after
             # this line the provider stays quiet until the process restarts.
             logger.warning("PROVIDER DISABLED until restart: provider=%s reason=%s: %s", pid, category, detail)
+        if uploads_just_lost:
+            logger.error("UPLOADS UNAVAILABLE: no paid provider")
         return status
 
     def _retry_later(self, pid: str, public: str, detail: str) -> ProviderStatus:
@@ -576,7 +587,7 @@ class ProviderRegistry:
             http = f"HTTP {error.status}" if error.status is not None else "no status"
             self._disable(
                 pid, category, f"{_PUBLIC_LABELS[category]} ({http}) at runtime",
-                f"runtime request failed ({http}, {error.kind}): {error.body or error}",
+                f"runtime request failed ({http}, {error.kind}): {clean_error_body(error.body or error)}",
             )
 
     def record_success(self, pid: str) -> None:

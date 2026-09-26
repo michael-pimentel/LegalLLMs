@@ -71,10 +71,21 @@ sample-only user's typed question still goes to the free providers.
   hourly; a success resets the schedule. Nothing polls healthy providers.
 - At runtime: auth/billing/404 -> disabled until restart; 429/5xx after retries -> 30s
   cooldown only (moved to the back of the chain, not disabled).
-- `/api/health` is 200 only when DB, Chroma and the embedder are OK AND at least one
-  sample provider AND one paid provider validated. Its `providers` list shows state and
-  a public reason. `ProviderStatus.reason` is public; `.detail` (upstream error body)
-  goes to the log only. Health is unauthenticated: never add model ids, bodies or env.
+- DELIBERATE (decision 4): a tripped spend limit / low credit is billing -> disabled
+  until restart, with NO automatic re-probe, even if the error says when access resumes.
+  Failing closed forces a look at why the app's own daily cap didn't stop spending
+  first. Don't "fix" this into auto-recovery without the owner's say-so.
+- `/api/health` (public; the platform's health check): checks only DB, Chroma and the
+  embedder. 503 `unhealthy` only when one of those is broken; otherwise 200 `ok`, or
+  200 `degraded` when no sample or no paid provider validates. It must never name a
+  provider or give a reason.
+- `/api/health/detail` (requires auth): all checks plus each provider's state and
+  public reason. `ProviderStatus.reason` is public; `.detail` (upstream error body)
+  goes to the log only. Never add model ids, upstream bodies or env to either endpoint.
+- Startup logs one `startup config:` INFO line (routing, models, paid prices, spend
+  limits; never keys) and, if no paid provider validates, one ERROR
+  `UPLOADS UNAVAILABLE: no paid provider` (also logged once if the last paid provider
+  is disabled at runtime).
 
 ## Provider quirks
 - No default model ids anywhere: `<PROVIDER>_MODEL` is required (ids get retired).
@@ -120,7 +131,9 @@ sample-only user's typed question still goes to the free providers.
 ## Phase status (Sprint 1, as of 2026-09-26)
 - Done: Phase 2 — routing, validation, retry/failover, cost caps, answer bounds
   (commits b635b45..61db0d0). Phase 0.5 — listed + probe validation, disable
-  classification, backoff re-probing, health detail.
+  classification, backoff re-probing. Phase 0.7 — public/detail health split, startup
+  config line, spend cap compared in whole micro-dollars (pilot: $0.65/day, 100k
+  tokens/user/day, uploads -> Anthropic Haiku only).
 - Next: Phase 0.6 — real Docker build, then commit the Docker files (`Dockerfile`,
   `docker-entrypoint.sh`, requirements split, `.dockerignore`, `.gitattributes`), which
   stay uncommitted until a build passes. Phase 3 — frontend innerHTML sinks, opt-in

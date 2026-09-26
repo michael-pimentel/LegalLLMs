@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
-from .base import BaseLLMProvider, LLMResponse, ProviderError, ProviderUnavailable, ToolSpec, Usage
+from .base import BaseLLMProvider, LLMResponse, ProviderError, ProviderUnavailable, ToolSpec, Usage, clean_error_body
 from .registry import DataClass, ProviderHandle, ProviderRegistry, check_policy
 
 logger = logging.getLogger("legalllms.providers")
@@ -170,7 +170,7 @@ class ResilientProvider(BaseLLMProvider):
                         handle.id, handle.model, attempt + 1, self.retry.max_retries + 1,
                         exc.kind, exc.status,
                         f"retry_in={delay:.1f}s" if will_retry else "giving_up",
-                        exc.body or "-",
+                        clean_error_body(exc.body) or "-",
                     )
                     if not will_retry:
                         break

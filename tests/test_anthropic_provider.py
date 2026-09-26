@@ -174,3 +174,21 @@ def test_list_models_maps_auth_failures(monkeypatch) -> None:
         provider.list_models()
 
     assert exc.value.kind == "auth"
+
+
+@pytest.mark.parametrize("cls,status,message", [
+    (anthropic.BadRequestError, 400, "You have reached your specified API usage limits. You will regain access on 2026-10-01 at 00:00 UTC."),
+    (anthropic.APIStatusError, 402, "Your credit balance is too low to access the Anthropic API."),
+])
+def test_spend_limit_and_billing_errors_are_billing_not_retryable_but_failover_eligible(monkeypatch, cls, status, message) -> None:
+    provider = _provider()
+
+    def raise_it(**kw):
+        raise _api_error(cls, status, message)
+
+    monkeypatch.setattr(provider._client.messages, "create", raise_it)
+
+    with pytest.raises(ProviderError) as exc:
+        provider.complete(HI)
+
+    assert exc.value.kind == "billing" and not exc.value.retryable and exc.value.failover_eligible

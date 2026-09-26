@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 import auth
 from agent import AgentLoop
 from agent.logging import AgentLogger
-from agent.loop import EmptyAnswerError
+from agent.loop import DEFAULT_DEADLINE_SECONDS, MAX_TOOL_ITERATIONS, EmptyAnswerError
 from ingest.embed_store import ChromaIngestor
 from providers import (
     SPECS,
@@ -57,8 +57,32 @@ usage_limiter = UsageLimiter.from_env()
 REQUEST_TOKEN_CEILING = int(os.getenv("REQUEST_TOKEN_CEILING", "60000"))
 
 
+def _log_startup_config() -> None:
+    """One INFO line with the EFFECTIVE non-secret configuration (after .env and
+    defaults), so every deploy's log shows which routing and spend limits are live.
+    Values only: this function never reads an API key."""
+    paid = [pid for pid in (routing_config.primary, routing_config.fallback) if pid]
+    referenced = list(dict.fromkeys([*paid, *routing_config.sample]))
+    models = ", ".join(f"{pid}={os.getenv(pid.upper() + '_MODEL') or '-'}" for pid in referenced)
+    prices = ", ".join(
+        f"{pid}={os.getenv(pid.upper() + '_PRICE_INPUT_PER_MTOK') or '?'}/{os.getenv(pid.upper() + '_PRICE_OUTPUT_PER_MTOK') or '?'}"
+        for pid in paid
+    )
+    logger.info(
+        "startup config: primary=%s fallback=%s sample_providers=%s models=[%s] paid_prices_usd_per_mtok_in/out=[%s] "
+        "global_daily_spend_cap_usd=%s user_daily_token_budget=%s request_token_ceiling=%s max_output_tokens=%s "
+        "agent_max_iterations=%s agent_deadline_seconds=%s max_question_chars=%s",
+        routing_config.primary or "-", routing_config.fallback or "-", ",".join(routing_config.sample) or "-",
+        models or "-", prices or "-",
+        usage_limiter.global_daily_spend_cap_usd, usage_limiter.user_daily_token_budget,
+        REQUEST_TOKEN_CEILING, os.getenv("MAX_OUTPUT_TOKENS", "2048"),
+        MAX_TOOL_ITERATIONS, DEFAULT_DEADLINE_SECONDS, MAX_QUESTION_CHARS,
+    )
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    _log_startup_config()
     # Validate every configured provider: its model must be listed AND a 1-token probe
     # must succeed (blocking network calls, so off the event loop). Afterwards the only
     # background activity is re-probing providers that failed TRANSIENTLY, on a
@@ -221,38 +245,68 @@ def _check_db() -> bool:
     return True
 
 
-@app.get("/api/health")
-def health_check() -> JSONResponse:
-    """200 only when the app can serve both flows: the database and Chroma respond,
-    the embedding model is loaded, at least one free SAMPLE provider validated, and
-    at least one PAID provider validated (validated = model listed + 1-token probe
-    succeeded). Otherwise 503.
-
-    `providers` lists each configured provider's state and a public reason. It never
-    includes upstream error bodies, model ids or anything from the environment: the
-    full diagnostic detail goes to the server log only."""
-    checks = {
+def _local_checks() -> dict[str, str]:
+    """Dependencies inside this container: a restart can fix these."""
+    return {
         "database": _check("database", _check_db),
         "chroma": _check("chroma", lambda: ingestor.collection.count() >= 0),
         "embedder": _check("embedder", lambda: ingestor.embedder is not None),
+    }
+
+
+def _provider_checks() -> dict[str, str]:
+    """Upstream LLM providers: a restart can't fix these."""
+    return {
         "sample_provider": _check("sample_provider", lambda: registry.valid_sample_count() >= 1),
         "paid_provider": _check("paid_provider", lambda: registry.valid_paid_count() >= 1),
     }
+
+
+def _overall_status(local: dict[str, str], providers: dict[str, str]) -> str:
+    if any(v != "ok" for v in local.values()):
+        return "unhealthy"
+    if any(v != "ok" for v in providers.values()):
+        return "degraded"
+    return "ok"
+
+
+@app.get("/api/health")
+def health_check() -> JSONResponse:
+    """PUBLIC liveness check (the platform's healthCheckPath).
+
+    Non-200 ONLY when a local dependency is broken — the database, Chroma or the
+    embedding model — i.e. something a restart can fix. When no sample provider or
+    no paid provider validates, the service is "degraded" but still 200: restarting
+    the container can't fix a provider outage, and a red check would block deploys
+    and bounce the service while uploads (or the sample) may still work.
+
+    Says nothing about providers — no names, states or reasons. That's
+    /api/health/detail, which requires auth."""
+    local = _local_checks()
+    overall = _overall_status(local, _provider_checks())
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE if overall == "unhealthy" else status.HTTP_200_OK,
+        content={"status": overall, "checks": local},
+    )
+
+
+@app.get("/api/health/detail")
+def health_detail(_owner: str = Depends(auth.get_current_user)) -> dict[str, Any]:
+    """AUTHENTICATED: every check plus each configured provider's state and public
+    reason. Never includes upstream error bodies, model ids or anything from the
+    environment; the full diagnostic detail is in the server log only."""
+    local = _local_checks()
+    provider_checks = _provider_checks()
     try:
         providers = registry.snapshot()
     except Exception:  # noqa: BLE001 - never let reporting break the health check itself
-        logger.warning("could not build provider snapshot for /api/health", exc_info=True)
+        logger.warning("could not build provider snapshot for /api/health/detail", exc_info=True)
         providers = []
-    healthy = all(v == "ok" for v in checks.values())
-    return JSONResponse(
-        status_code=status.HTTP_200_OK if healthy else status.HTTP_503_SERVICE_UNAVAILABLE,
-        content={
-            "status": "ok" if healthy else "unhealthy",
-            "service": "LegalLLMs Assistant API",
-            "checks": checks,
-            "providers": providers,
-        },
-    )
+    return {
+        "status": _overall_status(local, provider_checks),
+        "checks": {**local, **provider_checks},
+        "providers": providers,
+    }
 
 
 @app.post("/api/signup", response_model=AuthResponse)

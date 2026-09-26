@@ -413,3 +413,50 @@ def test_bearer_tokens_are_scrubbed_but_ordinary_words_are_not() -> None:
 
     assert "abcdefghijklmnop123" not in cleaned and "Bearer [redacted]" in cleaned
     assert "task-123" in cleaned and "risk-free" in cleaned
+
+
+# --- decision 4, kept deliberately: a spend limit fails CLOSED until restart ------------------------
+
+SPEND_LIMIT_ERRORS = [
+    failure("billing", 400, "You have reached your specified API usage limits. You will regain access on 2026-10-01 at 00:00 UTC."),
+    failure("billing", 402, '{"type":"error","error":{"type":"billing_error","message":"Your credit balance is too low."}}'),
+]
+
+
+@pytest.mark.parametrize("error", SPEND_LIMIT_ERRORS)
+def test_a_spend_limit_disables_uploads_until_restart_even_when_it_says_when_access_resumes(caplog, error) -> None:
+    """No automatic re-probe, even after the stated reset time: a tripped console limit
+    means the app's own $0.65/day cap didn't stop spending first, so uploads stay off
+    until someone looks and restarts."""
+    clock = FakeClock()
+    env = {k: v for k, v in BASE_ENV.items() if k != "FALLBACK_PROVIDER"}  # one paid provider, like the pilot
+    stubs = make_stubs(anthropic=[error])
+    registry = make_registry(stubs, env=env, clock=clock)
+    router = ProviderRouter(registry, RetryConfig(max_retries=2))
+
+    with caplog.at_level(logging.DEBUG, logger="legalllms.providers"):
+        with pytest.raises(ProviderUnavailable):
+            router.provider_for(DataClass.USER, **NO_SLEEP).complete(MSG)
+        for _ in range(14 * 24):  # two weeks of hourly ticks: well past any "regain access" time
+            clock.advance(3600)
+            registry.reprobe_due()
+
+    status = registry.status("anthropic")
+    assert status.state == "disabled" and status.category == "billing"
+    assert stubs["anthropic"].probe_calls == 1  # the startup probe only; never re-probed
+    assert len(stubs["anthropic"].calls) == 1  # the one request that hit the limit; not retried
+    with pytest.raises(NoProviderAvailable):
+        router.provider_for(DataClass.USER)
+    uploads = [(r.levelno, r.getMessage()) for r in caplog.records if "UPLOADS UNAVAILABLE" in r.getMessage()]
+    assert uploads == [(logging.ERROR, "UPLOADS UNAVAILABLE: no paid provider")]  # once, when the last one went
+
+
+def test_losing_the_primary_while_the_fallback_works_does_not_log_uploads_unavailable(caplog) -> None:
+    stubs = make_stubs(anthropic=[SPEND_LIMIT_ERRORS[0]])
+    registry = make_registry(stubs)
+
+    with caplog.at_level(logging.DEBUG, logger="legalllms.providers"):
+        ProviderRouter(registry, RetryConfig(max_retries=0)).provider_for(DataClass.USER, **NO_SLEEP).complete(MSG)
+
+    assert registry.status("anthropic").state == "disabled"
+    assert not [r for r in caplog.records if "UPLOADS UNAVAILABLE" in r.getMessage()]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 from pathlib import Path
@@ -25,7 +26,7 @@ import auth
 import server
 from providers.base import LLMResponse, Usage
 from providers.resilient import ProviderRouter, RetryConfig
-from tests._stubs import answer, busy, failure, make_registry, make_stubs
+from tests._stubs import BASE_ENV, answer, busy, failure, make_registry, make_stubs
 from usage import UsageLimiter
 
 # auth.py only runs init_db() once, at its own first import anywhere in the
@@ -553,131 +554,209 @@ def test_failed_requests_are_logged_with_their_outcome(client, monkeypatch) -> N
     assert record["status"] == "busy" and record["provider_calls"] == 0
 
 
-# --- health -----------------------------------------------------------------------------------------
+# --- health: public liveness vs authenticated detail -------------------------------------------------
 
-def test_health_is_ok_when_everything_works(client) -> None:
-    res = client.get("/api/health")
-
-    assert res.status_code == 200
-    assert res.json()["status"] == "ok"
-    assert res.json()["checks"] == {
-        "database": "ok", "chroma": "ok", "embedder": "ok", "sample_provider": "ok", "paid_provider": "ok",
-    }
-    assert {p["id"]: (p["role"], p["tier"], p["state"]) for p in res.json()["providers"]} == {
-        "anthropic": ("primary", "paid", "ok"),
-        "openai": ("fallback", "paid", "ok"),
-        "groq": ("sample", "free", "ok"),
-        "nvidia": ("sample", "free", "ok"),
-        "cerebras": ("sample", "free", "ok"),
-    }
+PROVIDER_IDS = ("anthropic", "openai", "groq", "nvidia", "cerebras")
+MODEL_IDS = ("claude-test", "gpt-test", "groq-test", "nvidia-test", "cerebras-test")
+KEYS = ("k-anthropic", "k-openai", "k-groq", "k-nvidia", "k-cerebras")
 
 
-def test_health_fails_when_no_paid_provider_has_a_verified_model(client, monkeypatch) -> None:
-    stubs = make_stubs()
-    stubs["anthropic"].served = set()
-    stubs["openai"].served = set()
-    _install(monkeypatch, stubs)
-
-    res = client.get("/api/health")
-
-    assert res.status_code == 503
-    assert res.json()["status"] == "unhealthy" and res.json()["checks"]["paid_provider"] == "fail"
-    assert res.json()["checks"]["database"] == "ok" and res.json()["checks"]["sample_provider"] == "ok"
-
-
-def test_health_fails_when_no_sample_provider_validates_even_with_a_healthy_paid_provider(client, monkeypatch) -> None:
-    stubs = make_stubs()
+def _all_free_down(stubs) -> None:
     stubs["groq"].probe_error = failure("billing", 402, "Payment required")
     stubs["nvidia"].served = set()
     stubs["cerebras"].probe_error = busy(503, "Service temporarily overloaded")
+
+
+def test_public_health_is_ok_and_minimal_when_everything_works(client) -> None:
+    res = client.get("/api/health")
+
+    assert res.status_code == 200
+    assert res.json() == {"status": "ok", "checks": {"database": "ok", "chroma": "ok", "embedder": "ok"}}
+
+
+def test_public_health_stays_200_degraded_when_all_free_providers_are_down(client, monkeypatch) -> None:
+    stubs = make_stubs()
+    _all_free_down(stubs)
     _install(monkeypatch, stubs)
 
     res = client.get("/api/health")
 
+    assert res.status_code == 200
+    assert res.json()["status"] == "degraded"
+
+
+def test_public_health_stays_200_degraded_when_no_paid_provider_validates(client, monkeypatch) -> None:
+    stubs = make_stubs()
+    stubs["anthropic"].served = set()
+    stubs["openai"].served = set()  # the free providers are fine, but uploads can't be served
+    _install(monkeypatch, stubs)
+
+    res = client.get("/api/health")
+
+    assert res.status_code == 200 and res.json()["status"] == "degraded"
+
+
+def test_public_health_is_ok_with_one_valid_paid_provider(client, monkeypatch) -> None:
+    stubs = make_stubs()
+    stubs["openai"].served = set()  # only the fallback is broken
+    _install(monkeypatch, stubs)
+
+    res = client.get("/api/health")
+
+    assert res.status_code == 200 and res.json()["status"] == "ok"
+
+
+@pytest.mark.parametrize("scenario", ["all_ok", "failures_with_upstream_bodies", "everything_down"])
+def test_public_health_never_leaks_provider_names_reasons_models_or_keys(client, monkeypatch, scenario) -> None:
+    stubs = make_stubs()
+    if scenario != "all_ok":
+        stubs["openai"].list_error = failure("auth", 401, "Incorrect API key provided: sk-proj-abcdef123456 UPSTREAM-BODY-MARKER")
+        stubs["cerebras"].probe_error = failure("billing", 402, "UPSTREAM-BODY-MARKER payment required")
+    if scenario == "everything_down":
+        _all_free_down(stubs)
+        stubs["anthropic"].served = set()
+    _install(monkeypatch, stubs)
+
+    res = client.get("/api/health")
+    text = res.text.lower()
+
+    assert set(res.json()) == {"status", "checks"}
+    assert set(res.json()["checks"]) == {"database", "chroma", "embedder"}
+    for word in (*PROVIDER_IDS, *MODEL_IDS, *KEYS, "provider", "reason", "billing", "upstream-body-marker", "sk-proj"):
+        assert word not in text, word
+
+
+@pytest.mark.parametrize("break_it,check", [
+    ("embedder", "embedder"),
+    ("chroma", "chroma"),
+    ("database", "database"),
+])
+def test_public_health_is_503_only_when_a_local_dependency_is_broken(client, monkeypatch, break_it, check) -> None:
+    if break_it == "embedder":
+        monkeypatch.setattr(server.ingestor, "embedder", None)
+    elif break_it == "chroma":
+        class BrokenCollection:
+            def count(self):
+                raise RuntimeError("chroma is down")
+        monkeypatch.setattr(server.ingestor, "collection", BrokenCollection())
+    else:
+        def broken():
+            raise RuntimeError("db is down")
+        monkeypatch.setattr(server.auth, "_connect", broken)
+
+    res = client.get("/api/health")
+
     assert res.status_code == 503
-    assert res.json()["checks"]["sample_provider"] == "fail" and res.json()["checks"]["paid_provider"] == "ok"
+    assert res.json()["status"] == "unhealthy" and res.json()["checks"][check] == "fail"
 
 
-def test_health_shows_each_providers_state_and_a_public_reason(client, monkeypatch) -> None:
+def test_a_broken_local_dependency_wins_over_provider_trouble(client, monkeypatch) -> None:
+    stubs = make_stubs()
+    _all_free_down(stubs)
+    _install(monkeypatch, stubs)
+    monkeypatch.setattr(server.ingestor, "embedder", None)
+
+    res = client.get("/api/health")
+
+    assert res.status_code == 503 and res.json()["status"] == "unhealthy"
+
+
+def test_health_detail_requires_auth(client) -> None:
+    assert client.get("/api/health/detail").status_code == 401
+    assert client.get("/api/health/detail", headers={"Authorization": "Bearer garbage"}).status_code == 401
+
+
+def test_health_detail_shows_every_check_and_each_providers_state_and_reason(client, monkeypatch) -> None:
     stubs = make_stubs()
     stubs["cerebras"].probe_error = failure("billing", 402, '{"message":"Payment required to access this resource. Visit your billing tab."}')
     stubs["nvidia"].probe_error = busy(503, "Service temporarily overloaded")
     stubs["openai"].list_error = failure("auth", 401, "Incorrect API key provided: sk-proj-abcdef123456")
     _install(monkeypatch, stubs)
+    token = _signup(client, "detail@example.com")
 
-    providers = {p["id"]: p for p in client.get("/api/health").json()["providers"]}
+    res = client.get("/api/health/detail", headers=_auth(token))
 
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "ok"  # groq still serves the sample and anthropic serves uploads
+    assert body["checks"] == {
+        "database": "ok", "chroma": "ok", "embedder": "ok", "sample_provider": "ok", "paid_provider": "ok",
+    }
+    providers = {p["id"]: p for p in body["providers"]}
+    assert (providers["anthropic"]["role"], providers["anthropic"]["tier"], providers["anthropic"]["state"]) == ("primary", "paid", "ok")
     assert providers["cerebras"]["state"] == "disabled"
     assert providers["cerebras"]["reason"] == "billing / payment required (HTTP 402) during probe; disabled until restart"
     assert providers["nvidia"]["state"] == "retrying"
     assert providers["nvidia"]["reason"].startswith("temporarily unavailable (HTTP 503) during probe; next probe in ")
     assert providers["openai"]["state"] == "disabled" and "authentication rejected (HTTP 401)" in providers["openai"]["reason"]
-    assert providers["groq"]["state"] == "ok" and providers["anthropic"]["state"] == "ok"
 
 
-def test_health_stays_green_with_one_valid_paid_provider(client, monkeypatch) -> None:
+def test_health_detail_reports_degraded_with_the_failing_provider_check(client, monkeypatch) -> None:
     stubs = make_stubs()
-    stubs["openai"].served = set()  # only the fallback is broken
+    _all_free_down(stubs)
     _install(monkeypatch, stubs)
+    token = _signup(client, "detail-degraded@example.com")
 
-    assert client.get("/api/health").status_code == 200
+    body = client.get("/api/health/detail", headers=_auth(token)).json()
 
-
-def test_free_providers_alone_do_not_make_the_service_healthy(client, monkeypatch) -> None:
-    stubs = make_stubs()
-    stubs["anthropic"].served = set()
-    stubs["openai"].served = set()  # groq and nvidia are fine, but they can't serve uploads
-    _install(monkeypatch, stubs)
-
-    assert client.get("/api/health").status_code == 503
+    assert body["status"] == "degraded"
+    assert body["checks"]["sample_provider"] == "fail" and body["checks"]["paid_provider"] == "ok"
 
 
-def test_health_fails_when_the_embedder_is_not_loaded(client, monkeypatch) -> None:
-    monkeypatch.setattr(server.ingestor, "embedder", None)
-
-    res = client.get("/api/health")
-
-    assert res.status_code == 503 and res.json()["checks"]["embedder"] == "fail"
-
-
-def test_health_fails_when_chroma_is_broken(client, monkeypatch) -> None:
-    class BrokenCollection:
-        def count(self):
-            raise RuntimeError("chroma is down")
-
-    monkeypatch.setattr(server.ingestor, "collection", BrokenCollection())
-
-    res = client.get("/api/health")
-
-    assert res.status_code == 503 and res.json()["checks"]["chroma"] == "fail"
-
-
-def test_health_fails_when_the_database_is_unreachable(client, monkeypatch) -> None:
-    def broken():
-        raise RuntimeError("db is down")
-
-    monkeypatch.setattr(server.auth, "_connect", broken)
-
-    res = client.get("/api/health")
-
-    assert res.status_code == 503 and res.json()["checks"]["database"] == "fail"
-
-
-def test_health_never_exposes_upstream_bodies_model_ids_or_keys(client, monkeypatch) -> None:
-    """Health is unauthenticated: it may name providers and their state, but the upstream
-    error body, the configured model ids, and anything from the environment stay in the log."""
+def test_health_detail_never_exposes_upstream_bodies_model_ids_or_keys(client, monkeypatch) -> None:
     stubs = make_stubs()
     stubs["openai"].list_error = failure("auth", 401, "Incorrect API key provided: sk-proj-abcdef123456. UPSTREAM-BODY-MARKER")
     stubs["cerebras"].probe_error = failure("billing", 402, "UPSTREAM-BODY-MARKER payment required")
     _install(monkeypatch, stubs)
+    token = _signup(client, "detail-secrets@example.com")
 
-    text = client.get("/api/health").text
+    text = client.get("/api/health/detail", headers=_auth(token)).text
 
     assert "UPSTREAM-BODY-MARKER" not in text and "sk-proj" not in text
-    for model in ("claude-test", "gpt-test", "groq-test", "nvidia-test", "cerebras-test"):
-        assert model not in text
-    for key in ("k-anthropic", "k-openai", "k-groq", "k-nvidia", "k-cerebras"):
-        assert key not in text
+    for secret in (*MODEL_IDS, *KEYS):
+        assert secret not in text
+
+
+# --- startup logging -----------------------------------------------------------------------------------
+
+def test_startup_config_is_logged_with_the_effective_values_and_no_keys(monkeypatch, caplog) -> None:
+    from providers.registry import load_routing_config
+
+    env = {**BASE_ENV, "FALLBACK_PROVIDER": "", "GLOBAL_DAILY_SPEND_CAP_USD": "0.65", "USER_DAILY_TOKEN_BUDGET": "100000"}
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(server, "routing_config", load_routing_config(env))
+    monkeypatch.setattr(server, "usage_limiter", UsageLimiter.from_env(env))
+
+    with caplog.at_level(logging.INFO, logger="legalllms"):
+        server._log_startup_config()
+
+    [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("startup config:")]
+    for expected in ("primary=anthropic", "fallback=-", "sample_providers=groq,nvidia,cerebras",
+                     "anthropic=claude-test", "anthropic=3/15", "global_daily_spend_cap_usd=0.65",
+                     "user_daily_token_budget=100000"):
+        assert expected in line, expected
+    for key in KEYS:
+        assert key not in line
+
+
+def test_uploads_unavailable_is_logged_once_at_startup_when_no_paid_provider_validates(caplog) -> None:
+    stubs = make_stubs()
+    stubs["anthropic"].served = set()
+    stubs["openai"].list_error = failure("auth", 401, "bad key")
+
+    with caplog.at_level(logging.WARNING, logger="legalllms.providers"):
+        make_registry(stubs)
+
+    lines = [r for r in caplog.records if "UPLOADS UNAVAILABLE" in r.getMessage()]
+    assert [(r.levelno, r.getMessage()) for r in lines] == [(logging.ERROR, "UPLOADS UNAVAILABLE: no paid provider")]
+
+
+def test_uploads_unavailable_is_not_logged_when_a_paid_provider_validates(caplog) -> None:
+    with caplog.at_level(logging.WARNING, logger="legalllms.providers"):
+        make_registry(make_stubs())
+
+    assert not [r for r in caplog.records if "UPLOADS UNAVAILABLE" in r.getMessage()]
 
 
 def test_providers_endpoint_lists_only_the_paid_routes(client) -> None:
