@@ -8,3 +8,15 @@ auth.db
 data/sample legal documents.pdf
 data/test_upload.txt
 .venv-e2e/
+
+# Per-user upload folders (DATA_FOLDER=./data puts each owner in data/<owner>/).
+# Directories only: tracked files directly in data/ (the sample contract) stay tracked.
+data/*/
+
+# Local SQLite state (AUTH_DB_PATH, usage counters) and its side files, wherever it lands.
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3

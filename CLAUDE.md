@@ -9,8 +9,9 @@ frontend; SQLite (accounts, sessions, usage) and Chroma live on one disk.
 ## Layout
 - `server.py` — routes, `/api/chat` orchestration, `/api/health`, `/api/config`, `ApiError`
   error codes, a global handler that turns unhandled exceptions into a JSON 500 (with
-  the security headers). Uploads are staged and rejected with 422 `no_text` when no
-  text is readable (scans), leaving no file or chunks.
+  the security headers). Uploads are staged and rejected, leaving no file or chunks and
+  never replacing a same-named document: 422 `no_text` when no text is readable (scans),
+  422 `unreadable_file` when the parser fails (damaged, password-protected, non-UTF-8 .txt).
 - `auth.py` — users + bearer sessions (SQLite at `AUTH_DB_PATH`)
 - `usage.py` — per-user daily token budget + global daily spend cap (same SQLite file)
 - `agent/` — `loop.py` (retrieve → tools → answer, caps, citations, abstention),

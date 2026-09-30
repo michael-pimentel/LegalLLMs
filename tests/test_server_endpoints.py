@@ -600,6 +600,48 @@ def test_an_upload_with_no_readable_text_is_rejected_and_leaves_nothing_behind(c
     assert docs["documents"] == [] and docs["total_chunks"] == 0
 
 
+def _password_protected_pdf() -> bytes:
+    import io
+
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=612, height=792)
+    writer.encrypt("secret")
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("filename, content", [
+    ("truncated.pdf", b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog"),
+    ("locked.pdf", _password_protected_pdf()),
+    ("fake.docx", b"this is not a zip archive"),
+    ("latin1.txt", "Café contract terms".encode("latin-1")),
+])
+def test_an_unreadable_upload_is_a_422_that_leaves_nothing_behind(client, filename, content) -> None:
+    token = _signup(client, f"unreadable-{filename}@example.com")
+
+    res = client.post("/api/upload", headers=_auth(token), files={"file": (filename, content, "application/octet-stream")})
+
+    assert res.status_code == 422
+    assert res.json() == {"detail": server.UNREADABLE_FILE_MESSAGE, "code": "unreadable_file"}
+    assert _owner_files(token) == []
+    assert client.get("/api/documents", headers=_auth(token)).json()["documents"] == []
+
+
+def test_an_unreadable_reupload_does_not_replace_the_readable_document_of_the_same_name(client) -> None:
+    token = _signup(client, "unreadable-reupload@example.com")
+    original = b"Section 1 Term\nThe term is one year."
+    assert client.post("/api/upload", headers=_auth(token), files={"file": ("terms.txt", original, "text/plain")}).status_code == 200
+
+    res = client.post("/api/upload", headers=_auth(token), files={"file": ("terms.txt", "Café".encode("latin-1"), "text/plain")})
+
+    assert res.status_code == 422 and res.json()["code"] == "unreadable_file"
+    assert (server.DATA_DIR / auth.get_user_id_for_token(token) / "terms.txt").read_bytes() == original
+    assert [d["source"] for d in client.get("/api/documents", headers=_auth(token)).json()["documents"]] == ["terms.txt"]
+
+
 def test_a_scanned_reupload_does_not_replace_the_readable_document_of_the_same_name(client) -> None:
     token = _signup(client, "notext-reupload@example.com")
     original = b"Section 1 Term\nThe term is one year."

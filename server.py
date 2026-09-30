@@ -518,6 +518,10 @@ def get_chunk_details(chunk_id: str, owner: str = Depends(auth.get_current_user)
 
 ALLOWED_UPLOAD_EXTENSIONS = {".pdf", ".docx", ".txt"}
 NO_TEXT_MESSAGE = "No readable text found. Scanned PDFs aren't supported yet."
+UNREADABLE_FILE_MESSAGE = (
+    "We couldn't read this file. It may be damaged or password-protected, "
+    "or a text file that isn't saved as UTF-8."
+)
 
 
 def _write_upload_within_limit(file: UploadFile, dest_path: Path) -> None:
@@ -560,9 +564,11 @@ def upload_document(file: UploadFile = File(...), owner: str = Depends(auth.get_
         _write_upload_within_limit(file, staging_path)
         try:
             has_text = bool(read_text_from_path(staging_path).strip())
-        except Exception:
-            logger.exception("Failed to read upload owner=%s filename=%s", owner, file.filename)
-            raise HTTPException(status_code=500, detail="Failed to process this document. Please try again.")
+        except Exception as exc:  # noqa: BLE001 - each parser fails differently (pypdf, python-docx, UTF-8)
+            # The user's file, not a server fault: damaged, password-protected, or a .txt
+            # that isn't UTF-8. The exception type is logged so real parser bugs stay visible.
+            logger.warning("upload rejected, unreadable file owner=%s error=%s", owner, type(exc).__name__)
+            raise ApiError(422, "unreadable_file", UNREADABLE_FILE_MESSAGE)
         if not has_text:
             logger.info("upload rejected, no readable text owner=%s", owner)
             raise ApiError(422, "no_text", NO_TEXT_MESSAGE)
