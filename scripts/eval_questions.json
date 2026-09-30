@@ -1,0 +1,27 @@
+{
+  "_about": "Retrieval eval for scripts/eval_retrieval.py. Each question's answer sits in one passage; `expected` is a short exact phrase from the document (matched case-insensitively, whitespace collapsed). caltrans_exhibit is a local, untracked file (a public Caltrans R/W Manual exhibit); its questions are skipped where it's absent.",
+  "documents": {
+    "sample_contract": "data/sample_contract.pdf",
+    "service_agreement": "data/service_agreement.txt",
+    "caltrans_exhibit": "data/sample legal documents.pdf"
+  },
+  "questions": [
+    {"id": "sc-1", "document": "sample_contract", "question": "How quickly does the insurer have to look into a covered claim?", "expected": "within ten days"},
+    {"id": "sc-2", "document": "sample_contract", "question": "Who is responsible for investigating covered claims?", "expected": "The insurer shall investigate all covered claims"},
+    {"id": "sc-3", "document": "sample_contract", "question": "Can either side end the agreement if the other is at fault?", "expected": "Either party may terminate this agreement for cause"},
+    {"id": "sc-4", "document": "sample_contract", "question": "Which article deals with ending the contract?", "expected": "Article III Termination"},
+    {"id": "sc-5", "document": "sample_contract", "question": "What kind of services does this agreement cover?", "expected": "Insurance Services Agreement"},
+
+    {"id": "sa-1", "document": "service_agreement", "question": "How many days does the customer have to pay an invoice?", "expected": "within 30 days of the invoice date"},
+    {"id": "sa-2", "document": "service_agreement", "question": "How much warning is needed to stop the contract from renewing automatically?", "expected": "at least 60 days before the end of the then-current term"},
+    {"id": "sa-3", "document": "service_agreement", "question": "How fast must the provider react to a critical incident?", "expected": "respond to critical incidents within four hours"},
+    {"id": "sa-4", "document": "service_agreement", "question": "Where would an arbitration take place?", "expected": "binding arbitration administered in San Francisco"},
+    {"id": "sa-5", "document": "service_agreement", "question": "What is the most either party can owe in damages?", "expected": "the total fees paid in the twelve months preceding the claim"},
+
+    {"id": "ct-1", "document": "caltrans_exhibit", "question": "On which page does the Quitclaim Deed template start?", "expected": "Quitclaim Deed 6.09.02.03 49"},
+    {"id": "ct-2", "document": "caltrans_exhibit", "question": "What is the R/W Manual reference for a Grant Deed?", "expected": "Grant Deed 6.09.02.01 27"},
+    {"id": "ct-3", "document": "caltrans_exhibit", "question": "What does text in square brackets mean in these templates?", "expected": "Items surrounded by brackets require author input"},
+    {"id": "ct-4", "document": "caltrans_exhibit", "question": "What should happen to the italic instructions before the document is final?", "expected": "are to be deleted from the final document"},
+    {"id": "ct-5", "document": "caltrans_exhibit", "question": "Where can I find guidance on vesting ownership and signature blocks?", "expected": "see Exhibit 6-EX-08"}
+  ]
+}

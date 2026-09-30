@@ -175,13 +175,21 @@ sample-only user's typed question still goes to the free providers.
 - Tests must never touch `./auth.db`, `./chroma_db` or `./logs`: point
   `AUTH_DB_PATH` / `CHROMA_PERSIST_DIR` / `DATA_FOLDER` / `AGENT_LOG_PATH` at a temp dir
   before importing `server` (see the header of `tests/test_server_endpoints.py`).
-- Run: `run-dev.bat` (activates `.venv`, `ENV=development` unless the shell or `.env`
-  sets it, port 8000), or `python server.py` (PORT, default 8000). Open
+- Run: `run-dev.bat` (cmd/PowerShell) or `./run-dev.sh` (Git Bash), which both activate
+  `.venv`, set `ENV=development` unless the shell or `.env` sets it, and use port 8000;
+  or `python server.py` (PORT, default 8000). Open
   http://localhost:8000, never the HTML file. CLI: `python main.py` (needs
   `MODEL_PROVIDER` and that provider's `_MODEL`).
 - Manual live scripts (need keys, may cost money, not collected by pytest):
   `tests/smoke_*.py`. `tests/cross_provider_eval.py` is broken (`AgentLoop` now requires
   `owner=`).
+- Retrieval eval (manual, not in the pytest run, no LLM calls):
+  `.venv\Scripts\python scripts/eval_retrieval.py [--json-out f.json] [--compare f.json]`.
+  Questions in `scripts/eval_questions.json` (expected = exact phrase; the script refuses
+  questions whose phrase isn't in the document). Ingests into a temp dir (closes Chroma
+  and deletes it: it holds document copies), blanks the cloud embedding keys and
+  requires the local model. Reports chunk sizes and hit@k / hit@1, isolated and combined.
+  Note: all-MiniLM-L6-v2 embeds only the first 256 tokens (~185 words) of a chunk.
 - Browser smoke test (manual, not in the pytest run; own venv, never in
   `requirements.txt`): `python -m venv .venv-e2e`,
   `.venv-e2e\Scripts\pip install -r requirements-e2e.txt`,
