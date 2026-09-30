@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -562,6 +564,93 @@ def test_api_docs_are_served_in_development(client, monkeypatch, path) -> None:
     assert client.get(path).status_code == 200
 
 
+# --- uploads with no readable text (scanned PDFs) ----------------------------------------------------
+
+def _blank_pdf() -> bytes:
+    """A valid one-page PDF with no text layer: what text extraction sees in a scan."""
+    import io
+
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=612, height=792)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+def _owner_files(token: str) -> list[str]:
+    folder = server.DATA_DIR / auth.get_user_id_for_token(token)
+    return sorted(p.name for p in folder.iterdir()) if folder.exists() else []
+
+
+@pytest.mark.parametrize("filename, content", [
+    ("scan.pdf", _blank_pdf()),
+    ("blank.txt", b"   \n\n\t  \n"),
+])
+def test_an_upload_with_no_readable_text_is_rejected_and_leaves_nothing_behind(client, filename, content) -> None:
+    token = _signup(client, f"notext-{filename}@example.com")
+
+    res = client.post("/api/upload", headers=_auth(token), files={"file": (filename, content, "application/octet-stream")})
+
+    assert res.status_code == 422
+    assert res.json() == {"detail": "No readable text found. Scanned PDFs aren't supported yet.", "code": "no_text"}
+    assert _owner_files(token) == []  # neither the file nor a staging copy
+    docs = client.get("/api/documents", headers=_auth(token)).json()
+    assert docs["documents"] == [] and docs["total_chunks"] == 0
+
+
+def test_a_scanned_reupload_does_not_replace_the_readable_document_of_the_same_name(client) -> None:
+    token = _signup(client, "notext-reupload@example.com")
+    original = b"Section 1 Term\nThe term is one year."
+    assert client.post("/api/upload", headers=_auth(token), files={"file": ("lease.txt", original, "text/plain")}).status_code == 200
+
+    res = client.post("/api/upload", headers=_auth(token), files={"file": ("lease.txt", b"  \n ", "text/plain")})
+
+    assert res.status_code == 422 and res.json()["code"] == "no_text"
+    assert _owner_files(token) == ["lease.txt"]
+    assert (server.DATA_DIR / auth.get_user_id_for_token(token) / "lease.txt").read_bytes() == original
+    docs = client.get("/api/documents", headers=_auth(token)).json()["documents"]
+    assert [d["source"] for d in docs] == ["lease.txt"]
+
+
+# --- unhandled errors ---------------------------------------------------------------------------------
+
+def test_an_unhandled_error_is_a_json_500_with_the_security_headers(monkeypatch) -> None:
+    token = _signup(TestClient(server.app), "boom@example.com")
+
+    def explode(_owner):
+        raise RuntimeError("internal detail that must not leak")
+
+    monkeypatch.setattr(server.ingestor, "list_indexed_documents", explode)
+    res = TestClient(server.app, raise_server_exceptions=False).get("/api/documents", headers=_auth(token))
+
+    assert res.status_code == 500
+    assert res.json() == {"detail": "Something went wrong. Please try again.", "code": "error"}
+    assert "internal detail" not in res.text
+    assert res.headers.get("content-security-policy") == server.CONTENT_SECURITY_POLICY
+    assert res.headers.get("x-content-type-options") == "nosniff"
+    assert res.headers.get("referrer-policy") == "no-referrer"
+
+
+# --- client config ------------------------------------------------------------------------------------
+
+def test_client_config_requires_auth(client) -> None:
+    assert client.get("/api/config").status_code == 401
+
+
+def test_the_chat_timeout_is_the_deadline_plus_the_slowest_provider_call_plus_a_margin(client, monkeypatch) -> None:
+    registry = make_registry(make_stubs(), env={**BASE_ENV, "PROVIDER_TIMEOUT_SECONDS": "20", "OPENAI_TIMEOUT_SECONDS": "41.5"})
+    monkeypatch.setattr(server, "registry", registry)
+    token = _signup(client, "config@example.com")
+
+    body = client.get("/api/config", headers=_auth(token)).json()
+
+    assert registry.max_call_timeout_seconds() == 41.5
+    expected = math.ceil(server.DEFAULT_DEADLINE_SECONDS + 41.5 + server.CHAT_TIMEOUT_MARGIN_SECONDS)
+    assert body == {"chat_timeout_seconds": expected, "max_question_chars": server.MAX_QUESTION_CHARS}
+
+
 # --- security headers and the CSP -------------------------------------------------------------------
 
 EXPECTED_CSP = (
@@ -999,7 +1088,8 @@ def test_the_frontend_drives_the_notice_from_the_servers_sample_only_flag() -> N
     js = (STATIC / "app.js").read_text(encoding="utf-8")
 
     assert "sampleNotice.hidden = !sampleOnly" in js
-    assert js.count("setSampleNotice(data.sample_only)") == 2  # on load and after upload / sample load
+    # On load, and after an upload or loading the sample.
+    assert len(re.findall(r"setSampleNotice\((res\.)?data\.sample_only\)", js)) == 2
 
 
 def test_startup_warns_when_the_spend_cap_fallback_is_in_use(monkeypatch, caplog) -> None:

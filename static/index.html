@@ -8,8 +8,16 @@
   <script src="/static/vendor/pdfjs/pdf.min.js"></script>
 </head>
 <body>
-  <!-- Auth Gate -->
-  <div class="auth-screen" id="authScreen">
+  <!-- Visible by default, so it is what you see when app.js can't load at all (the file
+       opened directly, or served by another server). With the stylesheet it stays
+       invisible for a few seconds; app.js hides it as soon as /api/health answers, and
+       only then shows the login screen. -->
+  <div class="backend-banner" id="backendBanner" role="alert">
+    <p>Backend not running. Start it with run-dev.bat and open <a href="http://localhost:8000/">http://localhost:8000</a>.</p>
+  </div>
+
+  <!-- Auth Gate (hidden until app.js has reached the backend) -->
+  <div class="auth-screen" id="authScreen" hidden>
     <div class="auth-layout">
       <div class="auth-hero">
         <div class="brand">
@@ -133,9 +141,11 @@
             <polyline points="17 8 12 3 7 8"></polyline>
             <line x1="12" y1="3" x2="12" y2="15"></line>
           </svg>
-          <span class="upload-text">Upload Contract</span>
+          <span class="upload-spinner" aria-hidden="true"></span>
+          <span class="upload-text" id="uploadLabel">Upload Contract</span>
           <span class="upload-subtext">PDF, DOCX, TXT</span>
         </div>
+        <p class="inline-message" id="uploadMessage" role="status" hidden></p>
       </div>
 
       <div class="sidebar-footer">
@@ -179,6 +189,7 @@
           <p>Ask questions about your uploaded agreements. The AI agent will search indexed clauses, retrieve surrounding section context, and provide validated source citations.</p>
 
           <button class="try-sample-btn" id="trySampleBtn" type="button">Try a sample contract</button>
+          <p class="inline-message" id="sampleMessage" role="status" hidden></p>
 
           <div class="suggestion-grid">
             <button class="suggestion-card" data-query="How many days does the customer have to pay an invoice before late interest starts accruing?">
@@ -209,6 +220,8 @@
              rule that routes their questions to free third-party providers). app.js toggles it
              from the `sample_only` flag the server returns. -->
         <p class="sample-notice" id="sampleNotice" hidden>This demo uses free third-party AI providers &mdash; don't enter confidential information here.</p>
+        <!-- Why sending is paused: the at-capacity countdown or the daily usage limit. -->
+        <p class="chat-notice" id="chatNotice" role="status" hidden></p>
         <form class="input-form" id="chatForm">
           <textarea
             id="questionInput"

@@ -7,7 +7,10 @@ frontend; SQLite (accounts, sessions, usage) and Chroma live on one disk.
 `AUDIT.md` is the source of truth for known gaps.
 
 ## Layout
-- `server.py` — routes, `/api/chat` orchestration, `/api/health`, `ApiError` error codes
+- `server.py` — routes, `/api/chat` orchestration, `/api/health`, `/api/config`, `ApiError`
+  error codes, a global handler that turns unhandled exceptions into a JSON 500 (with
+  the security headers). Uploads are staged and rejected with 422 `no_text` when no
+  text is readable (scans), leaving no file or chunks.
 - `auth.py` — users + bearer sessions (SQLite at `AUTH_DB_PATH`)
 - `usage.py` — per-user daily token budget + global daily spend cap (same SQLite file)
 - `agent/` — `loop.py` (retrieve → tools → answer, caps, citations, abstention),
@@ -124,6 +127,20 @@ sample-only user's typed question still goes to the free providers.
   (sessionStorage); then `wipeWorkspace()` clears the page in place instead.
 - `authFetch` never settles on a 401, so callers' `finally` blocks don't run then: reset
   UI state that must survive a 401 in `wipeWorkspace()`, not in `finally`.
+- Every request goes through `api()`: it never throws and returns `{ok, status, data,
+  code, message, retryAfter}` with a readable `message` for non-JSON bodies (proxy
+  502/413), offline, network failure and timeouts. `readJson()` is the only body parser.
+  No `alert()`/`confirm()`/`prompt()`: status goes in inline messages.
+- The page must be served by the backend. `index.html` ships with the "Backend not
+  running" banner visible and the login screen `hidden`; `startApp()` checks `file:` and
+  `/api/health` before showing either (so a file:// or Live Server page never shows the
+  login form).
+- Chat: the client timeout comes from `/api/config` (`chat_timeout_seconds` = agent
+  deadline + slowest provider call timeout + 5 s), never a hard-coded guess. Error codes
+  drive the UI: busy/unavailable/sample_unavailable/timeout/offline/network get Retry,
+  at_capacity disables send for Retry-After, daily_budget locks the input until reload.
+  Citation chips show section labels; chunk ids (they embed the owner id) stay in
+  `data-chunk-id`.
 
 ## CSP and security headers (`server.py` middleware, every response)
 - `Content-Security-Policy`: `'self'` only; no `'unsafe-inline'`, no `'unsafe-eval'`
@@ -157,7 +174,9 @@ sample-only user's typed question still goes to the free providers.
 - Tests must never touch `./auth.db`, `./chroma_db` or `./logs`: point
   `AUTH_DB_PATH` / `CHROMA_PERSIST_DIR` / `DATA_FOLDER` / `AGENT_LOG_PATH` at a temp dir
   before importing `server` (see the header of `tests/test_server_endpoints.py`).
-- Run: `python server.py` (PORT, default 8000). CLI: `python main.py` (needs
+- Run: `run-dev.bat` (activates `.venv`, `ENV=development` unless the shell or `.env`
+  sets it, port 8000), or `python server.py` (PORT, default 8000). Open
+  http://localhost:8000, never the HTML file. CLI: `python main.py` (needs
   `MODEL_PROVIDER` and that provider's `_MODEL`).
 - Manual live scripts (need keys, may cost money, not collected by pytest):
   `tests/smoke_*.py`. `tests/cross_provider_eval.py` is broken (`AgentLoop` now requires
@@ -184,11 +203,14 @@ sample-only user's typed question still goes to the free providers.
   XSS paths closed (tool-trace drawer removed, pdf.js eval off), token hygiene on
   logout/401, auth on `/api/providers`, fail-safe ENV. Step 2 — vendored pdf.js and
   fonts, enforced CSP + security headers, no /docs outside development, e2e smoke script.
+  Step 3 — frontend correctness: `api()`, inline errors, upload no_text/busy/reset, chat
+  Retry/countdown/budget lock/timeout, citation labels, backend banner, run-dev.bat,
+  JSON 500s.
 - Next: Phase 0.6 — real Docker build, then commit the Docker files (`Dockerfile`,
   `docker-entrypoint.sh`, requirements split, `.dockerignore`, `.gitattributes`), which
   stay uncommitted until a build passes (`.dockerignore` should also exclude `scripts/`
-  and `.venv-e2e`). Phase 3, rest — frontend correctness and UX fixes, opt-in
-  X-Forwarded-For trust, untrusted-chunk framing. Phase 4 — tests, `render.yaml`
+  and `.venv-e2e`; `.gitattributes` could add `*.bat text eol=crlf`). Phase 3, rest —
+  step 4 UX polish, opt-in X-Forwarded-For trust, untrusted-chunk framing. Phase 4 — tests, `render.yaml`
   (leave `ENV` unset or `production`), `DEPLOY.md`. Phase 5 — deploy and verify.
 - Still open from AUDIT.md: no OCR, DOCX tables dropped, stale chunks on re-upload,
   filename-stem collisions, strict UTF-8 .txt, no document/account deletion, no

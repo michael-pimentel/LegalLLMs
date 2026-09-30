@@ -4,6 +4,12 @@ A multi-provider RAG assistant for asking questions about legal contracts. Uploa
 
 > Pilot software — answers are not legal advice, and data may be reset during testing.
 
+## Run locally
+1. `python -m venv .venv`, then `.venv\Scripts\pip install -r requirements.txt`
+2. `copy .env.example .env` and fill in at least one provider (details below)
+3. `run-dev.bat` (Windows): activates `.venv`, sets `ENV=development` unless set, serves on port 8000
+4. Open http://localhost:8000. Opening `static/index.html` directly (or via Live Server) won't work.
+
 ## Local development
 
 ```bash

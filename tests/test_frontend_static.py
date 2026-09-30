@@ -182,10 +182,13 @@ def test_app_js_puts_no_style_attributes_in_markup() -> None:
 def test_nothing_is_loaded_from_another_origin() -> None:
     html = _read("index.html")
 
-    for name in ("index.html", "style.css", "app.js"):
+    for name in ("style.css", "app.js"):
         assert not re.search(r"https?://|//cdn|googleapis|gstatic", _read(name)), name
     assert re.findall(r'<script[^>]*\bsrc="([^"]+)"', html) == ["/static/vendor/pdfjs/pdf.min.js", "/static/app.js"]
     assert re.findall(r'<link[^>]*\bhref="([^"]+)"', html) == ["/static/style.css"]
+    assert not re.search(r"<(img|iframe|source|embed|object|video|audio)\b", html, re.I)
+    # The only absolute URL is the "backend not running" banner's link (a navigation, not a load).
+    assert re.findall(r'https?://[^\s"<]+', html) == ["http://localhost:8000/", "http://localhost:8000"]
     assert '"/static/vendor/pdfjs/pdf.worker.min.js"' in _read("app.js")  # same-origin worker, no blob:
 
 
@@ -232,3 +235,81 @@ def test_vendored_pdfjs_is_3_11_174_with_its_license() -> None:
     assert "Apache License" in (VENDOR / "pdfjs" / "LICENSE").read_text(encoding="utf-8")
     for license_file in ("LICENSE-Inter.txt", "LICENSE-FiraCode.txt"):
         assert "SIL OPEN FONT LICENSE" in (VENDOR / "fonts" / license_file).read_text(encoding="utf-8").upper()
+
+
+# --- requests, errors and state ---------------------------------------------------------------------
+
+def _opening_tag(html: str, element_id: str) -> str:
+    start = html.index(f'id="{element_id}"')
+    return html[html.rfind("<", 0, start): html.index(">", start) + 1]
+
+
+def _code(js: str) -> str:
+    """JS without // line comments (app.js has none inside strings), so guards match code only."""
+    return re.sub(r"(^|\s)//[^\n]*", r"\1", js)
+
+
+def test_no_blocking_dialogs() -> None:
+    js = _code(_read("app.js"))
+    for dialog in ("alert(", "confirm(", "prompt("):
+        assert dialog not in js, dialog
+
+
+def test_every_request_goes_through_the_safe_response_parser() -> None:
+    js = _code(_read("app.js"))
+
+    # One place parses bodies, and it tolerates non-JSON (a proxy's HTML 502, an empty 413).
+    assert js.count(".json()") == 1 and ".json()" in _function_body(js, "readJson")
+    # fetch() is called only by authFetch and api; authFetch only by api.
+    assert len(re.findall(r"\bfetch\(", js)) == 2
+    assert re.search(r"\bfetch\(", _function_body(js, "authFetch"))
+    assert re.search(r"\bfetch\(", _function_body(js, "api"))
+    assert len(re.findall(r"\bauthFetch\(", js)) == 2  # the definition and the call in api()
+    api = _function_body(js, "api")
+    assert "authFetch(" in api and "readJson(res)" in api and "messageForStatus(res.status)" in api
+    assert 'failure(0, "offline", OFFLINE_MESSAGE)' in api
+    assert "const OFFLINE_MESSAGE = \"You're offline. Check your connection.\";" in js
+
+
+def test_without_the_backend_the_page_shows_only_the_banner() -> None:
+    html, js = _read("index.html"), _read("app.js")
+
+    # Visible by default (app.js may not even load); the app stays hidden until it reaches the backend.
+    assert "hidden" not in _opening_tag(html, "backendBanner")
+    assert "hidden" in _opening_tag(html, "authScreen") and "hidden" in _opening_tag(html, "appLayout")
+    assert "Backend not running. Start it with run-dev.bat and open" in html
+    check = _function_body(js, "backendIsRunning")
+    assert 'location.protocol === "file:"' in check and '"/api/health"' in check
+    start = _function_body(js, "startApp")
+    assert start.index("backendIsRunning()") < start.index("showAuthScreen()")
+    assert start.index("backendIsRunning()") < start.index("showApp()")
+
+
+def test_the_auth_card_is_back_in_login_mode_after_signing_in() -> None:
+    js = _read("app.js")
+
+    submit = js[js.index('authForm.addEventListener("submit"'):]
+    submit = submit[: submit.index("\n  });")]
+    assert submit.index('setAuthMode("login")') < submit.index("showApp()")
+    assert "renderAuthMode()" in _function_body(js, "showAuthScreen")
+
+
+def test_citations_and_the_inspector_never_show_a_raw_chunk_id() -> None:
+    js = _read("app.js")
+
+    assert not re.search(r"(textContent|title|innerText)\s*=[^;]*\bchunk_id\b", js)
+    assert "chip.dataset.chunkId = c.chunk_id" in js
+
+
+def test_uploads_never_overlap_and_always_reset_the_file_input() -> None:
+    upload = _function_body(_read("app.js"), "handleFileUpload")
+
+    assert upload.index("if (isUploading)") < upload.index("api(")
+    assert upload.count('fileInput.value = ""') == 2  # the ignored overlap and after every attempt
+
+
+def test_the_chat_timeout_comes_from_the_server_config() -> None:
+    run = _function_body(_read("app.js"), "runChat")
+
+    assert "await clientConfigReady" in run
+    assert "timeoutMs: clientConfig ? clientConfig.chat_timeout_seconds * 1000 : 0" in run

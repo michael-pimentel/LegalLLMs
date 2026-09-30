@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import mimetypes
 import os
 import shutil
 import time
+import uuid
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -25,6 +27,7 @@ from agent import AgentLoop
 from agent.logging import AgentLogger
 from agent.loop import DEFAULT_DEADLINE_SECONDS, MAX_TOOL_ITERATIONS, EmptyAnswerError
 from ingest.embed_store import ChromaIngestor
+from ingest.parse_documents import read_text_from_path
 from providers import (
     SPECS,
     DataClass,
@@ -194,16 +197,30 @@ def _csp_report_only(value: str | None) -> bool:
 CSP_REPORT_ONLY = _csp_report_only(os.getenv("CSP_REPORT_ONLY"))
 
 
-# Registered after the docs gate, so it wraps it: every response gets these headers,
-# including static files, API errors and that 404.
-@app.middleware("http")
-async def _security_headers(request: Request, call_next):
-    response = await call_next(request)
+def _apply_security_headers(response):
     csp_header = "Content-Security-Policy-Report-Only" if CSP_REPORT_ONLY else "Content-Security-Policy"
     response.headers[csp_header] = CONTENT_SECURITY_POLICY
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     return response
+
+
+# Registered after the docs gate, so it wraps it: every response gets these headers,
+# including static files, API errors and that 404.
+@app.middleware("http")
+async def _security_headers(request: Request, call_next):
+    return _apply_security_headers(await call_next(request))
+
+
+# Unhandled exceptions are answered by Starlette's outermost ServerErrorMiddleware,
+# outside the middleware above, so this handler adds the headers itself. Starlette
+# re-raises afterwards, so uvicorn still logs the traceback.
+@app.exception_handler(Exception)
+async def _unhandled_error_handler(request: Request, _exc: Exception) -> JSONResponse:
+    logger.error("unhandled error on %s %s", request.method, request.url.path)
+    return _apply_security_headers(JSONResponse(
+        status_code=500, content={"detail": "Something went wrong. Please try again.", "code": "error"},
+    ))
 
 
 DATA_DIR = Path(os.getenv("DATA_FOLDER", "./data"))
@@ -404,6 +421,24 @@ def logout(authorization: str | None = Header(None)) -> dict[str, str]:
     return {"status": "ok"}
 
 
+CHAT_TIMEOUT_MARGIN_SECONDS = 5
+
+
+def _chat_timeout_seconds() -> int:
+    """How long the browser should wait for /api/chat before giving up. The agent
+    deadline is soft: it stops starting new tool rounds, then makes one final answer
+    call, which can take up to a provider's call timeout. So: deadline + the slowest
+    configured call timeout + a small margin. (Retries and failover can still run
+    longer; the client then shows a retryable timeout.)"""
+    return math.ceil(DEFAULT_DEADLINE_SECONDS + registry.max_call_timeout_seconds() + CHAT_TIMEOUT_MARGIN_SECONDS)
+
+
+@app.get("/api/config")
+def client_config(_owner: str = Depends(auth.get_current_user)) -> dict[str, int]:
+    """Server-side limits the web client mirrors, so it never has to guess them."""
+    return {"chat_timeout_seconds": _chat_timeout_seconds(), "max_question_chars": MAX_QUESTION_CHARS}
+
+
 @app.get("/api/providers")
 def list_providers(_owner: str = Depends(auth.get_current_user)) -> dict[str, Any]:
     """The providers that serve uploaded documents (primary, then fallback). The
@@ -482,6 +517,7 @@ def get_chunk_details(chunk_id: str, owner: str = Depends(auth.get_current_user)
 
 
 ALLOWED_UPLOAD_EXTENSIONS = {".pdf", ".docx", ".txt"}
+NO_TEXT_MESSAGE = "No readable text found. Scanned PDFs aren't supported yet."
 
 
 def _write_upload_within_limit(file: UploadFile, dest_path: Path) -> None:
@@ -516,7 +552,23 @@ def upload_document(file: UploadFile = File(...), owner: str = Depends(auth.get_
     user_dir = DATA_DIR / owner
     user_dir.mkdir(parents=True, exist_ok=True)
     dest_path = user_dir / Path(file.filename).name
-    _write_upload_within_limit(file, dest_path)
+    # Staged next to its destination and moved into place only once it has readable
+    # text: a scanned PDF must leave nothing behind, and must not overwrite an earlier
+    # document with the same name. (Any readable text yields at least one chunk.)
+    staging_path = user_dir / f".incoming-{uuid.uuid4().hex}{suffix}"
+    try:
+        _write_upload_within_limit(file, staging_path)
+        try:
+            has_text = bool(read_text_from_path(staging_path).strip())
+        except Exception:
+            logger.exception("Failed to read upload owner=%s filename=%s", owner, file.filename)
+            raise HTTPException(status_code=500, detail="Failed to process this document. Please try again.")
+        if not has_text:
+            logger.info("upload rejected, no readable text owner=%s", owner)
+            raise ApiError(422, "no_text", NO_TEXT_MESSAGE)
+        staging_path.replace(dest_path)
+    finally:
+        staging_path.unlink(missing_ok=True)
 
     try:
         chunks_count = ingestor.ingest_file(dest_path, owner=owner, force=True)

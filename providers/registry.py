@@ -418,6 +418,12 @@ class ProviderRegistry:
         """Free sample providers that passed validation."""
         return self._count_ok(self.config.sample)
 
+    def max_call_timeout_seconds(self) -> float:
+        """The longest per-call HTTP timeout of any configured provider (0 if none).
+        Read-only; the web client derives its chat timeout from it."""
+        with self._lock:
+            return max((h.settings.timeout_seconds for h in self._handles.values()), default=0.0)
+
     def snapshot(self) -> list[dict]:
         """Per-provider state and public reason, for /api/health. Never includes the
         diagnostic detail (upstream bodies), model ids, or anything from the env."""

@@ -500,6 +500,48 @@ select:focus-visible,
   color: var(--text-muted);
 }
 
+/* One upload at a time: while one runs the dropzone shows a spinner and ignores input. */
+.upload-dropzone.busy {
+  cursor: progress;
+  pointer-events: none;
+  border-color: var(--accent-indigo);
+}
+
+.upload-dropzone.busy svg,
+.upload-dropzone.busy .upload-subtext {
+  display: none;
+}
+
+.upload-spinner {
+  display: none;
+  width: 20px;
+  height: 20px;
+  border: 2px solid rgba(99, 102, 241, 0.3);
+  border-top-color: var(--accent-indigo);
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+}
+
+.upload-dropzone.busy .upload-spinner {
+  display: block;
+}
+
+/* Inline status lines (upload, sample contract) that replaced alert(). */
+.inline-message {
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.inline-message.error {
+  color: var(--accent-rose);
+}
+
+.inline-message.success {
+  color: var(--accent-emerald);
+}
+
 .sidebar-footer {
   padding-top: 0.75rem;
   border-top: 1px solid var(--border-color);
@@ -540,6 +582,51 @@ select:focus-visible,
 .auth-logout-btn:hover {
   color: var(--text-primary);
   border-color: var(--accent-rose);
+}
+
+/* "Backend not running" banner. Visible in the HTML by default; with this stylesheet
+   it only appears after 8 s unless app.js takes over first (.checking, then hidden or
+   .show), so a normal page load never flashes it. */
+.backend-banner {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+  background: var(--bg-dark);
+  visibility: hidden;
+  animation: backend-banner-reveal 0s linear 8s forwards;
+}
+
+.backend-banner.checking {
+  animation: none;
+}
+
+.backend-banner.show {
+  visibility: visible;
+  animation: none;
+}
+
+@keyframes backend-banner-reveal {
+  to { visibility: visible; }
+}
+
+.backend-banner p {
+  max-width: 460px;
+  padding: 1.25rem 1.5rem;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(244, 63, 94, 0.4);
+  background: rgba(244, 63, 94, 0.1);
+  color: var(--text-primary);
+  font-size: var(--text-base);
+  line-height: 1.6;
+  text-align: center;
+}
+
+.backend-banner a {
+  color: #a5b4fc;
 }
 
 /* Auth Gate */
@@ -974,6 +1061,38 @@ select:focus-visible,
   color: var(--accent-rose);
 }
 
+.answer-note {
+  font-size: var(--text-sm);
+  color: var(--accent-amber);
+}
+
+.retry-btn {
+  align-self: flex-start;
+  background: transparent;
+  border: 1px solid var(--border-color);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  padding: 0.35rem 0.9rem;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.retry-btn:hover {
+  border-color: var(--accent-indigo);
+  background: rgba(99, 102, 241, 0.12);
+}
+
+/* Why sending is paused (at-capacity countdown, daily usage limit). */
+.chat-notice {
+  max-width: 800px;
+  width: 100%;
+  font-size: var(--text-sm);
+  color: var(--accent-rose);
+}
+
 /* Citations Bar */
 .citations-box {
   display: flex;
@@ -1011,6 +1130,11 @@ select:focus-visible,
   background: rgba(99, 102, 241, 0.25);
   border-color: var(--accent-indigo);
   color: #fff;
+}
+
+.citation-chip:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 
 /* Input Area */
@@ -1275,15 +1399,6 @@ select:focus-visible,
 .nav-chunk-title {
   font-weight: 600;
   color: var(--text-primary);
-}
-
-.nav-chunk-id {
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
-  color: var(--accent-indigo);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .nav-chunk-preview {

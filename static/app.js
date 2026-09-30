@@ -5,7 +5,37 @@ const SESSION_EXPIRED_KEY = "legalllms_session_expired";
 const SESSION_RELOAD_AT_KEY = "legalllms_session_reload_at";
 const MIN_MS_BETWEEN_SESSION_RELOADS = 5000;
 
+const HEALTH_TIMEOUT_MS = 10000;
+const READING_MESSAGE = "Reading the contract...";
+const OFFLINE_MESSAGE = "You're offline. Check your connection.";
+const NETWORK_MESSAGE = "Couldn't reach the server. Please try again in a moment.";
+const TIMEOUT_MESSAGE = "The server took too long to answer. Please try again.";
+const BAD_RESPONSE_MESSAGE = "The server sent an unexpected response. Please try again.";
+const CHAT_TIMEOUT_MESSAGE = "This is taking longer than expected. Please try again, or ask a narrower question.";
+const INCOMPLETE_MESSAGE = "This answer may be incomplete. Try a narrower question.";
+// Used only if an at_capacity response somehow arrives without Retry-After.
+const FALLBACK_CAPACITY_WAIT_SECONDS = 60;
+// Chat failures that a plain resend can fix get a Retry button.
+const RETRYABLE_CHAT_CODES = new Set(["busy", "unavailable", "sample_unavailable", "timeout", "offline", "network"]);
+// Chat failures that read as "Error: ..."; the rest are expected, explainable conditions.
+const ERROR_CHAT_CODES = new Set(["error", "server_error", "bad_response"]);
+
+// Shown when a response has no usable `detail` (a proxy's HTML error page, an empty body).
+const STATUS_MESSAGES = {
+  400: "That request wasn't valid.",
+  403: "You don't have access to that.",
+  404: "That wasn't found.",
+  408: "The server took too long to respond. Please try again.",
+  413: "That file is too large to upload.",
+  422: "That request wasn't valid.",
+  429: "Too many requests. Please wait a moment and try again.",
+  502: "The server is temporarily unavailable. Please try again in a moment.",
+  503: "The server is temporarily unavailable. Please try again in a moment.",
+  504: "The server took too long to respond. Please try again.",
+};
+
 document.addEventListener("DOMContentLoaded", () => {
+  const backendBanner = document.getElementById("backendBanner");
   const authScreen = document.getElementById("authScreen");
   const appLayout = document.getElementById("appLayout");
   const authForm = document.getElementById("authForm");
@@ -25,8 +55,11 @@ document.addEventListener("DOMContentLoaded", () => {
   const documentList = document.getElementById("documentList");
   const totalChunkBadge = document.getElementById("totalChunkBadge");
   const sampleNotice = document.getElementById("sampleNotice");
+  const chatNotice = document.getElementById("chatNotice");
   const dropzone = document.getElementById("dropzone");
   const fileInput = document.getElementById("fileInput");
+  const uploadLabel = document.getElementById("uploadLabel");
+  const uploadMessage = document.getElementById("uploadMessage");
   const statusText = document.getElementById("statusText");
   const chatForm = document.getElementById("chatForm");
   const questionInput = document.getElementById("questionInput");
@@ -34,6 +67,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const messagesViewport = document.getElementById("messagesViewport");
   const welcomeCard = document.getElementById("welcomeCard");
   const trySampleBtn = document.getElementById("trySampleBtn");
+  const sampleMessage = document.getElementById("sampleMessage");
   const messagesList = document.getElementById("messagesList");
   const newChatBtn = document.getElementById("newChatBtn");
   const citationModal = document.getElementById("citationModal");
@@ -49,12 +83,129 @@ document.addEventListener("DOMContentLoaded", () => {
   const sidebarBackdrop = document.getElementById("sidebarBackdrop");
 
   let isProcessing = false;
+  let isUploading = false;
   let currentIsPdf = false;
   let pdfTextLayers = [];
+  // Server-side limits from /api/config. Until they arrive (or if they can't), chat
+  // requests run without a client timeout rather than a guessed one.
+  let clientConfig = null;
+  let clientConfigReady = Promise.resolve();
+  // at_capacity: no sending until this time (ms). daily_budget: no sending until reload.
+  let sendCooldownUntil = 0;
+  let sendCooldownTimer = null;
+  let budgetLocked = false;
 
   if (window.pdfjsLib) {
     pdfjsLib.GlobalWorkerOptions.workerSrc =
       "/static/vendor/pdfjs/pdf.worker.min.js"; // same origin: a real worker, no blob: wrapper
+  }
+
+  // --- Requests ---
+
+  // Wraps fetch() with the bearer token.
+  //
+  // On a 401 (missing/expired session) it calls endSession() and returns a promise
+  // that NEVER settles. Why: the page is about to reload to the login screen, and a
+  // rejected promise would let the caller render an error bubble, alert() or retry
+  // into that dying page (or into the next user's session, if the reload is
+  // skipped). The price: on a 401 the caller's then/catch AND finally blocks never
+  // run. So callers must not rely on `finally` to reset UI state for the 401 case;
+  // anything that must be reset then belongs in wipeWorkspace(), which endSession()
+  // runs when it can't reload.
+  async function authFetch(url, options = {}) {
+    const headers = { ...(options.headers || {}), Authorization: `Bearer ${authToken}` };
+    const res = await fetch(url, { ...options, headers });
+    if (res.status === 401) {
+      endSession({ expired: true });
+      return new Promise(() => {});
+    }
+    return res;
+  }
+
+  // Every request goes through api(). It never throws: whatever comes back (our JSON,
+  // a proxy's HTML error page, an empty body, a timeout, no network at all) becomes
+  // { ok, status, data, code, message, retryAfter }, where `message` is always a
+  // sentence a user can read. `auth: false` skips the token (login, signup, health).
+  async function api(url, { auth = true, timeoutMs = 0, ...options } = {}) {
+    const controller = timeoutMs > 0 ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    const init = controller ? { ...options, signal: controller.signal } : options;
+    let res;
+    try {
+      res = await (auth ? authFetch(url, init) : fetch(url, init));
+    } catch (err) {
+      if (err && err.name === "AbortError") return failure(0, "timeout", TIMEOUT_MESSAGE);
+      return navigator.onLine === false
+        ? failure(0, "offline", OFFLINE_MESSAGE)
+        : failure(0, "network", NETWORK_MESSAGE);
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const data = await readJson(res);
+    const retryAfter = Number(res.headers.get("Retry-After")) || 0;
+    if (res.ok) {
+      if (data === null) return failure(res.status, "bad_response", BAD_RESPONSE_MESSAGE);
+      return { ok: true, status: res.status, data, code: data.code || null, message: "", retryAfter };
+    }
+    const detail = data && typeof data.detail === "string" ? data.detail : "";
+    const code = (data && typeof data.code === "string" && data.code) || codeForStatus(res.status);
+    return { ok: false, status: res.status, data, code, message: detail || messageForStatus(res.status), retryAfter };
+  }
+
+  // The only place a response body is parsed; a body that isn't JSON comes back as null.
+  async function readJson(res) {
+    try {
+      return await res.json();
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function failure(status, code, message) {
+    return { ok: false, status, data: null, code, message, retryAfter: 0 };
+  }
+
+  function codeForStatus(status) {
+    if (status === 413) return "too_large";
+    if (status === 429) return "rate_limited";
+    return status >= 500 ? "server_error" : "error";
+  }
+
+  function messageForStatus(status) {
+    if (STATUS_MESSAGES[status]) return STATUS_MESSAGES[status];
+    return status >= 500
+      ? "Something went wrong on our side. Please try again."
+      : `Something went wrong (HTTP ${status}). Please try again.`;
+  }
+
+  // --- Startup: is the backend there? ---
+
+  // The page has to come from the backend itself. Opened as a file, or from another
+  // server (e.g. VS Code Live Server), /api/health is missing or isn't our JSON: show
+  // the banner and never the login form.
+  async function backendIsRunning() {
+    if (location.protocol === "file:") return false;
+    const res = await api("/api/health", { auth: false, timeoutMs: HEALTH_TIMEOUT_MS, cache: "no-store" });
+    // 503 "unhealthy" is still our backend answering, so it counts as running.
+    return Boolean(res.data) && typeof res.data.status === "string";
+  }
+
+  async function startApp() {
+    backendBanner.classList.add("checking"); // app.js decides now, not the CSS fallback
+    if (!(await backendIsRunning())) {
+      backendBanner.classList.remove("checking");
+      backendBanner.classList.add("show");
+      return;
+    }
+    backendBanner.hidden = true;
+    if (authToken) {
+      showApp();
+    } else {
+      setAuthMode("login");
+      showAuthScreen();
+      showSessionExpiredNoticeOnce();
+    }
   }
 
   // --- Auth Gate ---
@@ -62,13 +213,20 @@ document.addEventListener("DOMContentLoaded", () => {
   function showApp() {
     authScreen.hidden = true;
     appLayout.hidden = false;
+    clientConfigReady = loadClientConfig();
     initDocuments();
     questionInput.focus();
   }
 
   function showAuthScreen() {
     appLayout.hidden = true;
+    renderAuthMode();
     authScreen.hidden = false;
+  }
+
+  async function loadClientConfig() {
+    const res = await api("/api/config");
+    clientConfig = res.ok ? res.data : null;
   }
 
   const SESSION_EXPIRED_MESSAGE = "Your session expired. Please log in again.";
@@ -141,8 +299,19 @@ document.addEventListener("DOMContentLoaded", () => {
     modalDocViewport.replaceChildren();
     pdfTextLayers = [];
     questionInput.value = "";
+    questionInput.disabled = false;
+    clearInterval(sendCooldownTimer);
+    sendCooldownTimer = null;
+    sendCooldownUntil = 0;
+    budgetLocked = false;
+    showInlineMessage(chatNotice, "");
     setProcessing(false);
+    setUploading(false);
+    fileInput.value = "";
+    showInlineMessage(uploadMessage, "");
+    showInlineMessage(sampleMessage, "");
     trySampleBtn.disabled = false;
+    clientConfig = null;
   }
 
   function showAuthMessage(text) {
@@ -167,19 +336,18 @@ document.addEventListener("DOMContentLoaded", () => {
   function setAuthMode(mode) {
     authMode = mode;
     authError.hidden = true;
-    if (mode === "signup") {
-      authTitle.textContent = "Sign up";
-      authSubmitLabel.textContent = "Sign up";
-      authToggleText.textContent = "Already have an account?";
-      authToggleBtn.textContent = "Log in";
-      authPassword.setAttribute("autocomplete", "new-password");
-    } else {
-      authTitle.textContent = "Log in";
-      authSubmitLabel.textContent = "Log in";
-      authToggleText.textContent = "Don't have an account?";
-      authToggleBtn.textContent = "Sign up";
-      authPassword.setAttribute("autocomplete", "current-password");
-    }
+    renderAuthMode();
+  }
+
+  // The card's title, button, toggle and autocomplete always follow `authMode`, and
+  // showAuthScreen() re-renders them, so the card can't say one mode and be in another.
+  function renderAuthMode() {
+    const signup = authMode === "signup";
+    authTitle.textContent = signup ? "Sign up" : "Log in";
+    authSubmitLabel.textContent = signup ? "Sign up" : "Log in";
+    authToggleText.textContent = signup ? "Already have an account?" : "Don't have an account?";
+    authToggleBtn.textContent = signup ? "Log in" : "Sign up";
+    authPassword.setAttribute("autocomplete", signup ? "new-password" : "current-password");
   }
 
   authToggleBtn.addEventListener("click", () => {
@@ -193,37 +361,30 @@ document.addEventListener("DOMContentLoaded", () => {
     authSubmitBtn.classList.add("loading");
 
     const endpoint = authMode === "signup" ? "/api/signup" : "/api/login";
-    try {
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: authEmail.value.trim(), password: authPassword.value }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.detail || "Authentication failed");
-      }
-      authToken = data.token;
-      localStorage.setItem(AUTH_TOKEN_KEY, authToken);
-      authForm.reset();
-      showApp();
-    } catch (err) {
-      showAuthMessage(err.message);
-    } finally {
-      authSubmitBtn.disabled = false;
-      authSubmitBtn.classList.remove("loading");
+    const res = await api(endpoint, {
+      auth: false,
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: authEmail.value.trim(), password: authPassword.value }),
+    });
+    authSubmitBtn.disabled = false;
+    authSubmitBtn.classList.remove("loading");
+
+    if (!res.ok || typeof res.data.token !== "string") {
+      showAuthMessage(res.message || BAD_RESPONSE_MESSAGE);
+      return;
     }
+    authToken = res.data.token;
+    localStorage.setItem(AUTH_TOKEN_KEY, authToken);
+    authForm.reset();
+    // Back to login mode, so the card is right if the login screen shows again.
+    setAuthMode("login");
+    showApp();
   });
 
   logoutBtn.addEventListener("click", async () => {
-    try {
-      await fetch("/api/logout", {
-        method: "POST",
-        headers: { Authorization: `Bearer ${authToken}` },
-      });
-    } catch (err) {
-      // Network error talking to /api/logout shouldn't block a client-side logout.
-    }
+    // Best effort: a failed /api/logout shouldn't block a client-side logout.
+    await api("/api/logout", { method: "POST" });
     endSession({ expired: false });
   });
 
@@ -241,40 +402,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
   sidebarBackdrop.addEventListener("click", closeSidebar);
 
-  // Wraps fetch() with the bearer token.
-  //
-  // On a 401 (missing/expired session) it calls endSession() and returns a promise
-  // that NEVER settles. Why: the page is about to reload to the login screen, and a
-  // rejected promise would let the caller render an error bubble, alert() or retry
-  // into that dying page (or into the next user's session, if the reload is
-  // skipped). The price: on a 401 the caller's then/catch AND finally blocks never
-  // run. So callers must not rely on `finally` to reset UI state for the 401 case;
-  // anything that must be reset then belongs in wipeWorkspace(), which endSession()
-  // runs when it can't reload.
-  async function authFetch(url, options = {}) {
-    const headers = { ...(options.headers || {}), Authorization: `Bearer ${authToken}` };
-    const res = await fetch(url, { ...options, headers });
-    if (res.status === 401) {
-      endSession({ expired: true });
-      return new Promise(() => {});
-    }
-    return res;
-  }
-
-  // Initialize Data
-  if (authToken) {
-    showApp();
-  } else {
-    setAuthMode("login");
-    showAuthScreen();
-    showSessionExpiredNoticeOnce();
-  }
-
   // Auto-resize textarea
-  questionInput.addEventListener("input", () => {
+  function resizeQuestionInput() {
     questionInput.style.height = "auto";
     questionInput.style.height = `${Math.min(questionInput.scrollHeight, 160)}px`;
-  });
+  }
+
+  questionInput.addEventListener("input", resizeQuestionInput);
 
   // Enter sends the message, Shift+Enter inserts a newline
   questionInput.addEventListener("keydown", (e) => {
@@ -288,6 +422,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // the chat input, so you never have to click into it first.
   const FOCUS_STEALING_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT", "BUTTON"]);
   document.addEventListener("keydown", (e) => {
+    if (appLayout.hidden) return;
     if (e.ctrlKey || e.metaKey || e.altKey || e.key.length !== 1) return;
     if (citationModal.classList.contains("active")) return;
     const active = document.activeElement;
@@ -299,10 +434,10 @@ document.addEventListener("DOMContentLoaded", () => {
   document.querySelectorAll(".suggestion-card").forEach((card) => {
     card.addEventListener("click", () => {
       const query = card.getAttribute("data-query");
-      if (query && !isProcessing) {
+      if (query && !isProcessing && !sendBlocked()) {
         questionInput.value = query;
-        questionInput.dispatchEvent(new Event("input"));
-        chatForm.dispatchEvent(new Event("submit"));
+        resizeQuestionInput();
+        chatForm.requestSubmit();
       }
     });
   });
@@ -314,12 +449,14 @@ document.addEventListener("DOMContentLoaded", () => {
     closeSidebar();
   });
 
-  // Dropzone File Upload
-  dropzone.addEventListener("click", () => fileInput.click());
+  // Dropzone File Upload (one at a time: ignored while an upload is running)
+  dropzone.addEventListener("click", () => {
+    if (!isUploading) fileInput.click();
+  });
 
   dropzone.addEventListener("dragover", (e) => {
     e.preventDefault();
-    dropzone.classList.add("drag-over");
+    if (!isUploading) dropzone.classList.add("drag-over");
   });
 
   dropzone.addEventListener("dragleave", () => {
@@ -360,64 +497,56 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   // Chat Form Submit
-  chatForm.addEventListener("submit", async (e) => {
+  chatForm.addEventListener("submit", (e) => {
     e.preventDefault();
     const question = questionInput.value.trim();
-    if (!question || isProcessing) return;
+    if (!question || isProcessing || sendBlocked()) return;
 
-    // Hide welcome card
     welcomeCard.style.display = "none";
-
-    // Add User Message
-    appendUserMessage(question);
-    questionInput.value = "";
-    questionInput.style.height = "auto";
     closeSidebar();
-
-    // Add Assistant Skeleton
-    const botRow = appendBotSkeleton();
-    setProcessing(true);
-
-    try {
-      const response = await authFetch("/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          // The server chooses the provider and model (routing policy); the
-          // client no longer sends either.
-          question: question,
-          top_k: 5,
-        }),
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        const failure = new Error(errorData.detail || "Error completing request");
-        failure.code = errorData.code;
-        throw failure;
-      }
-
-      const data = await response.json();
-      updateBotMessage(botRow, data);
-    } catch (err) {
-      updateBotMessageError(botRow, err.message, err.code);
-    } finally {
-      setProcessing(false);
-      questionInput.focus();
-    }
+    appendUserMessage(question);
+    runChat(question, appendBotSkeleton());
   });
 
   // --- Functions ---
 
-  async function initDocuments() {
-    try {
-      const res = await authFetch("/api/documents");
-      const data = await res.json();
-      renderDocumentList(data.documents, data.total_chunks);
-      setSampleNotice(data.sample_only);
-    } catch (err) {
-      documentList.innerHTML = `<div class="doc-skeleton">Could not load documents</div>`;
+  // Sends `question` and renders the outcome into `botRow` (Retry reuses the row).
+  // The question stays in the input until the request succeeds, so a failure never
+  // loses it.
+  async function runChat(question, botRow) {
+    setProcessing(true);
+    await clientConfigReady;
+    const res = await api("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      // The server chooses the provider and model (routing policy); the client sends neither.
+      body: JSON.stringify({ question, top_k: 5 }),
+      // A little longer than the server can take (it computes this from its own config).
+      timeoutMs: clientConfig ? clientConfig.chat_timeout_seconds * 1000 : 0,
+    });
+    setProcessing(false);
+
+    if (res.ok) {
+      updateBotMessage(botRow, res.data);
+      // Only if it's still the question that was sent: the user may have typed the next one.
+      if (questionInput.value.trim() === question) {
+        questionInput.value = "";
+        resizeQuestionInput();
+      }
+    } else {
+      renderChatError(botRow, question, res);
     }
+    if (!questionInput.disabled) questionInput.focus();
+  }
+
+  async function initDocuments() {
+    const res = await api("/api/documents");
+    if (!res.ok) {
+      renderDocumentListMessage(`Could not load your contracts. ${res.message}`);
+      return;
+    }
+    renderDocumentList(res.data.documents, res.data.total_chunks);
+    setSampleNotice(res.data.sample_only);
   }
 
   // The server says whether this user's questions currently go to free third-party
@@ -425,6 +554,21 @@ document.addEventListener("DOMContentLoaded", () => {
   // confidential information" notice above the chat input exactly then.
   function setSampleNotice(sampleOnly) {
     sampleNotice.hidden = !sampleOnly;
+  }
+
+  // Sets (or, with empty text, hides) one of the inline status lines that replaced alert().
+  function showInlineMessage(element, text, kind = "") {
+    element.textContent = text;
+    element.classList.toggle("error", kind === "error");
+    element.classList.toggle("success", kind === "success");
+    element.hidden = !text;
+  }
+
+  function renderDocumentListMessage(text) {
+    const message = document.createElement("div");
+    message.className = "doc-skeleton";
+    message.textContent = text;
+    documentList.replaceChildren(message);
   }
 
   function renderDocumentList(docs, totalChunks) {
@@ -468,54 +612,57 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // Shared by handleFileUpload and handleTrySample — both endpoints return
-  // the same {filename, indexed_chunks, documents} shape on success.
+  // the same {filename, indexed_chunks, documents, sample_only} shape on success.
   function applyUploadResult(data) {
     renderDocumentList(data.documents, data.documents.reduce((acc, d) => acc + d.chunk_count, 0));
     setSampleNotice(data.sample_only);
-    statusText.textContent = `Ingested ${data.filename} (${data.indexed_chunks} chunks)`;
+    statusText.textContent = `Added ${data.filename}`;
+  }
+
+  function setUploading(uploading, label = "") {
+    isUploading = uploading;
+    dropzone.classList.toggle("busy", uploading);
+    dropzone.setAttribute("aria-busy", String(uploading));
+    uploadLabel.textContent = uploading ? label : "Upload Contract";
   }
 
   async function handleFileUpload(file) {
+    if (isUploading) {
+      fileInput.value = "";
+      return;
+    }
+    setUploading(true, `Uploading ${file.name}...`);
+    showInlineMessage(uploadMessage, "");
     statusText.textContent = `Uploading ${file.name}...`;
     const formData = new FormData();
     formData.append("file", file);
 
-    try {
-      const res = await authFetch("/api/upload", {
-        method: "POST",
-        body: formData,
-      });
-
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.detail || "Upload failed");
-      }
-
-      applyUploadResult(await res.json());
-    } catch (err) {
-      alert(`Upload error: ${err.message}`);
+    const res = await api("/api/upload", { method: "POST", body: formData });
+    // Reset so choosing the same file again fires `change` (after an edit, or a failure).
+    fileInput.value = "";
+    setUploading(false);
+    if (res.ok) {
+      applyUploadResult(res.data);
+      showInlineMessage(uploadMessage, `Added ${res.data.filename}.`, "success");
+    } else {
+      showInlineMessage(uploadMessage, `Couldn't add ${file.name}. ${res.message}`, "error");
       statusText.textContent = "Upload failed";
     }
   }
 
   async function handleTrySample() {
     trySampleBtn.disabled = true;
+    showInlineMessage(sampleMessage, "");
     statusText.textContent = "Loading sample contract...";
 
-    try {
-      const res = await authFetch("/api/sample-contract", { method: "POST" });
-
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.detail || "Could not load the sample contract");
-      }
-
-      applyUploadResult(await res.json());
-    } catch (err) {
-      alert(`Sample contract error: ${err.message}`);
+    const res = await api("/api/sample-contract", { method: "POST" });
+    trySampleBtn.disabled = false;
+    if (res.ok) {
+      applyUploadResult(res.data);
+      showInlineMessage(sampleMessage, "Sample contract loaded. Ask a question below.", "success");
+    } else {
+      showInlineMessage(sampleMessage, `Couldn't load the sample contract. ${res.message}`, "error");
       statusText.textContent = "Sample contract failed to load";
-    } finally {
-      trySampleBtn.disabled = false;
     }
   }
 
@@ -523,12 +670,50 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function setProcessing(processing) {
     isProcessing = processing;
-    sendBtn.disabled = processing;
-    if (processing) {
-      statusText.textContent = "Agent reasoning & querying ChromaDB...";
-    } else {
-      statusText.textContent = "System Ready";
-    }
+    statusText.textContent = processing ? READING_MESSAGE : "System Ready";
+    updateSendButton();
+  }
+
+  function sendBlocked() {
+    return budgetLocked || sendCooldownUntil > Date.now();
+  }
+
+  function updateSendButton() {
+    sendBtn.disabled = isProcessing || sendBlocked();
+  }
+
+  // at_capacity: honor the server's Retry-After with a visible countdown.
+  function startSendCooldown(seconds) {
+    sendCooldownUntil = Date.now() + seconds * 1000;
+    clearInterval(sendCooldownTimer);
+    const tick = () => {
+      const left = Math.ceil((sendCooldownUntil - Date.now()) / 1000);
+      if (left <= 0) {
+        clearInterval(sendCooldownTimer);
+        sendCooldownTimer = null;
+        sendCooldownUntil = 0;
+        showInlineMessage(chatNotice, "");
+      } else {
+        showInlineMessage(chatNotice, `We're at capacity right now. You can ask again in ${formatWait(left)}.`, "error");
+      }
+      updateSendButton();
+    };
+    sendCooldownTimer = setInterval(tick, 1000);
+    tick();
+  }
+
+  // daily_budget: every question until the reset would be refused, so the input stays
+  // disabled, with the reset message, until the page is reloaded.
+  function lockForDailyBudget(message) {
+    budgetLocked = true;
+    questionInput.disabled = true;
+    showInlineMessage(chatNotice, message, "error");
+    updateSendButton();
+  }
+
+  function formatWait(seconds) {
+    if (seconds < 60) return `${seconds}s`;
+    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
   }
 
   function appendUserMessage(text) {
@@ -545,15 +730,18 @@ document.addEventListener("DOMContentLoaded", () => {
   function appendBotSkeleton() {
     const row = document.createElement("div");
     row.className = "message-row assistant";
-    row.innerHTML = `
-      <div class="avatar bot">AI</div>
-      <div class="message-bubble">
-        <div class="text-content">Thinking & searching contract clauses...</div>
-      </div>
-    `;
+    row.innerHTML = `<div class="avatar bot">AI</div><div class="message-bubble"></div>`;
+    resetToSkeleton(row);
     messagesList.appendChild(row);
     scrollToBottom();
     return row;
+  }
+
+  function resetToSkeleton(row) {
+    const text = document.createElement("div");
+    text.className = "text-content";
+    text.textContent = READING_MESSAGE;
+    row.querySelector(".message-bubble").replaceChildren(text);
   }
 
   function updateBotMessage(row, data) {
@@ -566,46 +754,83 @@ document.addEventListener("DOMContentLoaded", () => {
     textDiv.textContent = data.answer;
     bubble.appendChild(textDiv);
 
+    // The agent ran out of rounds, time or token budget and answered with what it had.
+    if (data.incomplete) {
+      const note = document.createElement("p");
+      note.className = "answer-note";
+      note.textContent = INCOMPLETE_MESSAGE;
+      bubble.appendChild(note);
+    }
+
     // Citations
     if (data.citations && data.citations.length > 0) {
       const citationsBox = document.createElement("div");
       citationsBox.className = "citations-box";
       citationsBox.innerHTML = `<span class="citations-label">Sources:</span>`;
-
-      data.citations.forEach((c) => {
-        const chip = document.createElement("button");
-        chip.className = "citation-chip";
-        chip.textContent = `${c.chunk_id} (${c.parent_section || "Clause"})`;
-        chip.addEventListener("click", () => {
-          if (!c.source) {
-            alert("Source document for this citation could not be located.");
-            return;
-          }
-          openDocumentInspector(c.source, c.chunk_id, c.parent_section);
-        });
-        citationsBox.appendChild(chip);
-      });
-
+      data.citations.forEach((c, i) => citationsBox.appendChild(citationChip(c, data.citations, i)));
       bubble.appendChild(citationsBox);
     }
 
     scrollToBottom();
   }
 
-  // "busy" / "at_capacity" / "daily_budget" are expected, retryable or
-  // explainable conditions, so they read as plain messages; only a real
-  // failure gets the "Error:" prefix.
-  function updateBotMessageError(row, errorMsg, code) {
-    const bubble = row.querySelector(".message-bubble");
-    const prefix = !code || code === "error" ? "Error: " : "";
+  // A citation reads as its section heading (plus the document when an answer cites
+  // several); repeats of the same label get "(2)", "(3)". Never the raw chunk id,
+  // which embeds the owner id; the chip keeps it in data-chunk-id for the inspector.
+  function citationChip(c, all, index) {
+    const multipleDocs = new Set(all.map((x) => x.source)).size > 1;
+    const labelOf = (x) => {
+      const section = x.parent_section || "Cited clause";
+      return multipleDocs && x.source ? `${section} · ${x.source}` : section;
+    };
+    const label = labelOf(c);
+    const repeat = all.slice(0, index + 1).filter((x) => labelOf(x) === label).length;
+
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "citation-chip";
+    chip.textContent = repeat > 1 ? `${label} (${repeat})` : label;
+    chip.dataset.chunkId = c.chunk_id;
+    if (c.source) {
+      chip.title = `Open in ${c.source}`;
+      chip.addEventListener("click", () =>
+        openDocumentInspector(c.source, chip.dataset.chunkId, c.parent_section || "Cited clause"),
+      );
+    } else {
+      chip.disabled = true;
+      chip.title = "The source document for this citation is no longer available.";
+    }
+    return chip;
+  }
+
+  function renderChatError(row, question, res) {
     const text = document.createElement("div");
     text.className = "text-content error";
-    text.textContent = `${prefix}${errorMsg}`;
-    bubble.replaceChildren(text);
+    if (res.code === "timeout") text.textContent = CHAT_TIMEOUT_MESSAGE;
+    else text.textContent = ERROR_CHAT_CODES.has(res.code) ? `Error: ${res.message}` : res.message;
+    const parts = [text];
+
+    if (RETRYABLE_CHAT_CODES.has(res.code)) {
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "retry-btn";
+      retry.textContent = "Retry";
+      retry.addEventListener("click", () => {
+        if (isProcessing || sendBlocked()) return;
+        resetToSkeleton(row);
+        runChat(question, row);
+      });
+      parts.push(retry);
+    }
+    row.querySelector(".message-bubble").replaceChildren(...parts);
+
+    if (res.code === "at_capacity") startSendCooldown(res.retryAfter || FALLBACK_CAPACITY_WAIT_SECONDS);
+    if (res.code === "daily_budget") lockForDailyBudget(res.message);
+    scrollToBottom();
   }
 
   async function openDocumentInspector(source, highlightChunkId = null, highlightLabel = null) {
-    modalChunkId.textContent = highlightChunkId || "Browsing";
+    modalChunkId.textContent = highlightChunkId ? "Cited clause" : "Document";
     modalSectionTitle.textContent = highlightLabel || source;
     modalSourceDoc.textContent = `Source: ${source}`;
     modalChunkCount.textContent = "0 Chunks";
@@ -617,31 +842,36 @@ document.addEventListener("DOMContentLoaded", () => {
     currentIsPdf = source.toLowerCase().endsWith(".pdf");
     pdfTextLayers = [];
 
+    const res = await api(`/api/documents/${encodeURIComponent(source)}`);
+    if (!res.ok) {
+      showInspectorError(res.message);
+      return;
+    }
+    modalChunkCount.textContent = `${res.data.total_chunks} Chunks`;
+    renderChunkNav(res.data.chunks, highlightChunkId);
+
+    if (!currentIsPdf) {
+      renderDocViewport(res.data.chunks, highlightChunkId);
+      return;
+    }
     try {
-      const res = await authFetch(`/api/documents/${encodeURIComponent(source)}`);
-      if (!res.ok) throw new Error("Document not found in index");
-      const data = await res.json();
-
-      modalChunkCount.textContent = `${data.total_chunks} Chunks`;
-      renderChunkNav(data.chunks, highlightChunkId);
-
-      if (currentIsPdf) {
-        await renderPdfViewport(source, data.chunks, highlightChunkId);
-      } else {
-        renderDocViewport(data.chunks, highlightChunkId);
-      }
+      await renderPdfViewport(source, res.data.chunks, highlightChunkId);
     } catch (err) {
       // pdf.js fetches the raw file itself, so its 401 never passes through authFetch.
       if (err && err.status === 401) {
         endSession({ expired: true });
         return;
       }
-      modalChunkNav.innerHTML = "";
-      const failure = document.createElement("div");
-      failure.className = "doc-skeleton";
-      failure.textContent = `Could not load document: ${err.message}`;
-      modalDocViewport.replaceChildren(failure);
+      showInspectorError(err && err.status ? messageForStatus(err.status) : "This PDF couldn't be displayed.");
     }
+  }
+
+  function showInspectorError(text) {
+    modalChunkNav.innerHTML = "";
+    const failure = document.createElement("div");
+    failure.className = "doc-skeleton";
+    failure.textContent = `Could not load document: ${text}`;
+    modalDocViewport.replaceChildren(failure);
   }
 
   function renderChunkNav(chunks, highlightChunkId) {
@@ -656,15 +886,11 @@ document.addEventListener("DOMContentLoaded", () => {
       title.className = "nav-chunk-title";
       title.textContent = c.parent_section || `Clause ${idx + 1}`;
 
-      const id = document.createElement("span");
-      id.className = "nav-chunk-id";
-      id.textContent = c.chunk_id;
-
       const preview = document.createElement("span");
       preview.className = "nav-chunk-preview";
       preview.textContent = c.text.slice(0, 90).replace(/\s+/g, " ");
 
-      item.append(title, id, preview);
+      item.append(title, preview);
       item.addEventListener("click", () => {
         modalChunkNav.querySelectorAll(".nav-chunk-item.active").forEach((el) => el.classList.remove("active"));
         item.classList.add("active");
@@ -808,4 +1034,6 @@ document.addEventListener("DOMContentLoaded", () => {
   function scrollToBottom() {
     messagesViewport.scrollTop = messagesViewport.scrollHeight;
   }
+
+  startApp();
 });
