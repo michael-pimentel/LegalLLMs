@@ -112,6 +112,17 @@ sample-only user's typed question still goes to the free providers.
   tokens scrubbed); request payloads never are.
 - Never print or commit keys. `.env` is git-ignored; check key presence by length only.
 
+## Frontend (`static/`, no framework, no build step, no JS test runner)
+- Never build markup from data: use `textContent` / DOM nodes. `innerHTML` may only be
+  assigned string literals. Guards for this live in `tests/test_frontend_static.py`
+  (pytest tests that read the static files).
+- pdf.js 3.x must keep `isEvalSupported: false` in `getDocument` (CVE-2024-4367).
+- The bearer token is in localStorage. Logout and every 401 go through `endSession()`,
+  which clears it and reloads the page, so no previous user's DOM, inspector content or
+  notice survives. A 401 also shows "Your session expired" once on the login screen.
+- `ENV=production` omits `tool_trace` from `/api/chat` (it's model output; the JSONL log
+  keeps tool names). `/api/providers` requires auth; the UI doesn't call it.
+
 ## Commands
 - Setup (Windows): `python -m venv .venv`, `.venv\Scripts\activate`,
   `pip install -r requirements-dev.txt` (prod pins + pytest; the prod image uses
@@ -129,18 +140,20 @@ sample-only user's typed question still goes to the free providers.
 - Shell: Windows with Git Bash and PowerShell. Scripts that run in Linux (`*.sh`,
   `Dockerfile`) must stay LF.
 
-## Phase status (Sprint 1, as of 2026-09-26)
+## Phase status (Sprint 1, as of 2026-09-29)
 - Done: Phase 2 — routing, validation, retry/failover, cost caps, answer bounds
   (commits b635b45..61db0d0). Phase 0.5 — listed + probe validation, disable
   classification, backoff re-probing. Phase 0.7 — public/detail health split, startup
   config line, spend cap compared in whole micro-dollars (pilot: $0.65/day, 100k
-  tokens/user/day, uploads -> Anthropic Haiku only).
+  tokens/user/day, uploads -> Anthropic Haiku only). Phase 3, frontend step 1 — both
+  XSS paths closed (tool-trace drawer removed, pdf.js eval off), token hygiene on
+  logout/401, auth on `/api/providers`.
 - Next: Phase 0.6 — real Docker build, then commit the Docker files (`Dockerfile`,
   `docker-entrypoint.sh`, requirements split, `.dockerignore`, `.gitattributes`), which
-  stay uncommitted until a build passes. Phase 3 — frontend innerHTML sinks, opt-in
-  X-Forwarded-For trust, CSP and security headers, no /docs in production, auth on
-  `/api/providers`, untrusted-chunk framing. Phase 4 — tests, `render.yaml`, `DEPLOY.md`.
-  Phase 5 — deploy and verify.
+  stay uncommitted until a build passes. Phase 3, rest — self-hosted pdf.js and fonts,
+  CSP and security headers, no /docs in production, frontend correctness and UX fixes,
+  opt-in X-Forwarded-For trust, untrusted-chunk framing. Phase 4 — tests, `render.yaml`
+  (must set `ENV=production`), `DEPLOY.md`. Phase 5 — deploy and verify.
 - Still open from AUDIT.md: no OCR, DOCX tables dropped, stale chunks on re-upload,
   filename-stem collisions, strict UTF-8 .txt, no document/account deletion, no
   password reset, backups not scripted.

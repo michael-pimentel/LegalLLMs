@@ -42,6 +42,9 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("legalllms")
 
+# ENV=production turns off developer-only surface area (see ChatResponse.tool_trace).
+IS_PRODUCTION = os.getenv("ENV", "").strip().lower() == "production"
+
 # --- Providers, routing policy and cost controls -------------------------------------
 #
 # User-uploaded documents may only go to the paid PRIMARY_PROVIDER /
@@ -226,7 +229,10 @@ class ChatResponse(BaseModel):
     citations: List[CitationItem]
     incomplete: bool
     iterations: int
-    tool_trace: List[ToolTraceItem]
+    # The model's tool calls with their arguments verbatim: model output, which
+    # contract text can steer. Returned for local debugging only; with
+    # ENV=production the key is omitted (the JSONL log still records tool names).
+    tool_trace: Optional[List[ToolTraceItem]] = Field(default=None, exclude_if=lambda v: v is None)
     provider: str
     model: str
     abstained: bool = False
@@ -345,9 +351,10 @@ def logout(authorization: str | None = Header(None)) -> dict[str, str]:
 
 
 @app.get("/api/providers")
-def list_providers() -> dict[str, Any]:
+def list_providers(_owner: str = Depends(auth.get_current_user)) -> dict[str, Any]:
     """The providers that serve uploaded documents (primary, then fallback). The
-    server picks between them; this is informational, not a selector."""
+    server picks between them; this is informational, not a selector. Requires a
+    login because it names providers and model ids; the web UI doesn't call it."""
     providers = []
     for role, pid in (("primary", routing_config.primary), ("fallback", routing_config.fallback)):
         if not pid:
@@ -514,8 +521,8 @@ def chat_endpoint(req: ChatRequest, owner: str = Depends(auth.get_current_user))
     total_chunks, bundled_chunks = ingestor.owner_summary(owner)
     if total_chunks == 0:
         return ChatResponse(
-            answer=NO_DOCUMENTS_MESSAGE, citations=[], incomplete=False, iterations=0, tool_trace=[],
-            provider="", model="", code="no_documents",
+            answer=NO_DOCUMENTS_MESSAGE, citations=[], incomplete=False, iterations=0,
+            tool_trace=None if IS_PRODUCTION else [], provider="", model="", code="no_documents",
         )
 
     # 2. Routing class: free-tier providers may see the request ONLY when everything
@@ -622,7 +629,7 @@ def chat_endpoint(req: ChatRequest, owner: str = Depends(auth.get_current_user))
         citations=citations_hydrated,
         incomplete=result.incomplete,
         iterations=result.iterations,
-        tool_trace=trace_items,
+        tool_trace=None if IS_PRODUCTION else trace_items,
         provider=meter.last_provider,
         model=meter.last_model,
         abstained=result.abstained,

@@ -118,15 +118,6 @@
         </button>
       </div>
 
-      <!-- Provider selector: the server picks the provider now (routing policy), so
-           this is hidden. Kept in the DOM because app.js still reads the active model from it. -->
-      <div class="sidebar-section" hidden>
-        <label class="section-label">LLM Provider</label>
-        <select id="providerSelect" class="custom-select">
-          <option value="">Loading providers…</option>
-        </select>
-      </div>
-
       <!-- Contract Library -->
       <div class="sidebar-section flex-grow">
         <div class="section-header">
@@ -172,7 +163,6 @@
             </svg>
           </button>
           <h2>Contract Intelligence Chat</h2>
-          <span class="active-model-tag" id="activeModelTag">Loading…</span>
         </div>
       </header>
 

@@ -1,4 +1,6 @@
 const AUTH_TOKEN_KEY = "legalllms_token";
+// sessionStorage flag set when a 401 ends the session, so the login screen can say why once.
+const SESSION_EXPIRED_KEY = "legalllms_session_expired";
 
 document.addEventListener("DOMContentLoaded", () => {
   const authScreen = document.getElementById("authScreen");
@@ -17,8 +19,6 @@ document.addEventListener("DOMContentLoaded", () => {
   let authToken = localStorage.getItem(AUTH_TOKEN_KEY);
 
   const sidebar = document.getElementById("sidebar");
-  const providerSelect = document.getElementById("providerSelect");
-  const activeModelTag = document.getElementById("activeModelTag");
   const documentList = document.getElementById("documentList");
   const totalChunkBadge = document.getElementById("totalChunkBadge");
   const sampleNotice = document.getElementById("sampleNotice");
@@ -45,7 +45,6 @@ document.addEventListener("DOMContentLoaded", () => {
   const menuToggleBtn = document.getElementById("menuToggleBtn");
   const sidebarBackdrop = document.getElementById("sidebarBackdrop");
 
-  let currentProvider = "anthropic";
   let isProcessing = false;
   let currentIsPdf = false;
   let pdfTextLayers = [];
@@ -60,16 +59,43 @@ document.addEventListener("DOMContentLoaded", () => {
   function showApp() {
     authScreen.style.display = "none";
     appLayout.style.display = "flex";
-    initProviders();
     initDocuments();
     questionInput.focus();
   }
 
   function showAuthScreen() {
-    authToken = null;
-    localStorage.removeItem(AUTH_TOKEN_KEY);
     appLayout.style.display = "none";
     authScreen.style.display = "flex";
+  }
+
+  // Logout and every 401 end the session the same way: drop the token and reload,
+  // so nothing from the previous user (messages, the inspector's text or PDF
+  // canvas, pdfTextLayers, the sample notice) survives into the next login.
+  function endSession({ expired }) {
+    localStorage.removeItem(AUTH_TOKEN_KEY);
+    if (expired) {
+      try {
+        sessionStorage.setItem(SESSION_EXPIRED_KEY, "1");
+      } catch (err) {
+        // Storage can be unavailable (some private modes); the notice is optional.
+      }
+    }
+    location.reload();
+  }
+
+  // Shows "session expired" on the login screen once after a 401, then forgets it.
+  function showSessionExpiredNoticeOnce() {
+    let expired = false;
+    try {
+      expired = sessionStorage.getItem(SESSION_EXPIRED_KEY) === "1";
+      sessionStorage.removeItem(SESSION_EXPIRED_KEY);
+    } catch (err) {
+      return;
+    }
+    if (expired) {
+      authError.textContent = "Your session expired. Please log in again.";
+      authError.style.display = "block";
+    }
   }
 
   const authSubmitLabel = authSubmitBtn.querySelector(".btn-label");
@@ -135,7 +161,7 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch (err) {
       // Network error talking to /api/logout shouldn't block a client-side logout.
     }
-    showAuthScreen();
+    endSession({ expired: false });
   });
 
   // Mobile sidebar toggle: the sidebar is off-canvas below the 768px
@@ -152,14 +178,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
   sidebarBackdrop.addEventListener("click", closeSidebar);
 
-  // Wraps fetch() with the bearer token; on a 401 (missing/expired session)
-  // it drops back to the login screen instead of surfacing a raw error.
+  // Wraps fetch() with the bearer token. A 401 (missing/expired session) ends the
+  // session and reloads to the login screen; the returned promise never settles, so
+  // callers don't render an error (or an alert) into a page that's being replaced.
   async function authFetch(url, options = {}) {
     const headers = { ...(options.headers || {}), Authorization: `Bearer ${authToken}` };
     const res = await fetch(url, { ...options, headers });
     if (res.status === 401) {
-      showAuthScreen();
-      throw new Error("Session expired. Please log in again.");
+      endSession({ expired: true });
+      return new Promise(() => {});
     }
     return res;
   }
@@ -170,6 +197,7 @@ document.addEventListener("DOMContentLoaded", () => {
   } else {
     setAuthMode("login");
     showAuthScreen();
+    showSessionExpiredNoticeOnce();
   }
 
   // Auto-resize textarea
@@ -207,13 +235,6 @@ document.addEventListener("DOMContentLoaded", () => {
         chatForm.dispatchEvent(new Event("submit"));
       }
     });
-  });
-
-  // Provider Select Change
-  providerSelect.addEventListener("change", (e) => {
-    currentProvider = e.target.value;
-    const selectedOpt = providerSelect.options[providerSelect.selectedIndex];
-    activeModelTag.textContent = selectedOpt.getAttribute("data-model") || selectedOpt.text;
   });
 
   // New Chat
@@ -317,49 +338,6 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   // --- Functions ---
-
-  async function initProviders() {
-    try {
-      const res = await fetch("/api/providers");
-      const data = await res.json();
-      providerSelect.innerHTML = "";
-      if (!data.providers.length) activeModelTag.textContent = "No model available";
-
-      let selectedFound = false;
-
-      data.providers.forEach((p) => {
-        const opt = document.createElement("option");
-        opt.value = p.id;
-        const freeBadge = p.is_free ? " [FREE]" : "";
-        const statusBadge = p.configured ? "" : " (API Key Needed)";
-        opt.text = `${p.name}${freeBadge}${statusBadge}`;
-        opt.setAttribute("data-model", p.default_model);
-        if (!p.configured && p.id !== "ollama") opt.disabled = true;
-
-        if (p.id === data.current_default && p.configured) {
-          opt.selected = true;
-          currentProvider = p.id;
-          activeModelTag.textContent = `${p.default_model} (${p.id.toUpperCase()})`;
-          selectedFound = true;
-        }
-        providerSelect.appendChild(opt);
-      });
-
-      // Fallback to first configured option if default was unconfigured
-      if (!selectedFound) {
-        for (let i = 0; i < providerSelect.options.length; i++) {
-          if (!providerSelect.options[i].disabled) {
-            providerSelect.selectedIndex = i;
-            currentProvider = providerSelect.options[i].value;
-            activeModelTag.textContent = providerSelect.options[i].getAttribute("data-model");
-            break;
-          }
-        }
-      }
-    } catch (err) {
-      statusText.textContent = "Error connecting to server";
-    }
-  }
 
   async function initDocuments() {
     try {
@@ -486,9 +464,10 @@ document.addEventListener("DOMContentLoaded", () => {
   function appendUserMessage(text) {
     const row = document.createElement("div");
     row.className = "message-row user";
-    row.innerHTML = `
-      <div class="message-bubble">${escapeHtml(text)}</div>
-    `;
+    const bubble = document.createElement("div");
+    bubble.className = "message-bubble";
+    bubble.textContent = text;
+    row.appendChild(bubble);
     messagesList.appendChild(row);
     scrollToBottom();
   }
@@ -510,33 +489,6 @@ document.addEventListener("DOMContentLoaded", () => {
   function updateBotMessage(row, data) {
     const bubble = row.querySelector(".message-bubble");
     bubble.innerHTML = "";
-
-    // Tool Trace Drawer if tool calls occurred
-    if (data.tool_trace && data.tool_trace.length > 0) {
-      const drawer = document.createElement("div");
-      drawer.className = "tool-trace-drawer";
-      const callNames = data.tool_trace.map((t) => t.tool_name).join(", ");
-      drawer.innerHTML = `
-        <div class="tool-trace-header">
-          <span>⚙️ Agent Executed ${data.tool_trace.length} Tool Call(s): ${callNames}</span>
-          <span>▼</span>
-        </div>
-        <div class="tool-trace-content" style="display: none;">
-          ${data.tool_trace
-            .map(
-              (t) =>
-                `[Turn ${t.iteration + 1}] ${t.tool_name}(${JSON.stringify(t.arguments)})`
-            )
-            .join("<br/>")}
-        </div>
-      `;
-
-      drawer.querySelector(".tool-trace-header").addEventListener("click", () => {
-        const content = drawer.querySelector(".tool-trace-content");
-        content.style.display = content.style.display === "none" ? "block" : "none";
-      });
-      bubble.appendChild(drawer);
-    }
 
     // Answer Text
     const textDiv = document.createElement("div");
@@ -576,7 +528,10 @@ document.addEventListener("DOMContentLoaded", () => {
   function updateBotMessageError(row, errorMsg, code) {
     const bubble = row.querySelector(".message-bubble");
     const prefix = !code || code === "error" ? "Error: " : "";
-    bubble.innerHTML = `<div class="text-content" style="color: var(--accent-rose);">${prefix}${escapeHtml(errorMsg)}</div>`;
+    const text = document.createElement("div");
+    text.className = "text-content error";
+    text.textContent = `${prefix}${errorMsg}`;
+    bubble.replaceChildren(text);
   }
 
   async function openDocumentInspector(source, highlightChunkId = null, highlightLabel = null) {
@@ -606,8 +561,16 @@ document.addEventListener("DOMContentLoaded", () => {
         renderDocViewport(data.chunks, highlightChunkId);
       }
     } catch (err) {
+      // pdf.js fetches the raw file itself, so its 401 never passes through authFetch.
+      if (err && err.status === 401) {
+        endSession({ expired: true });
+        return;
+      }
       modalChunkNav.innerHTML = "";
-      modalDocViewport.innerHTML = `<div class="doc-skeleton">Could not load document: ${escapeHtml(err.message)}</div>`;
+      const failure = document.createElement("div");
+      failure.className = "doc-skeleton";
+      failure.textContent = `Could not load document: ${err.message}`;
+      modalDocViewport.replaceChildren(failure);
     }
   }
 
@@ -680,6 +643,9 @@ document.addEventListener("DOMContentLoaded", () => {
     const loadingTask = pdfjsLib.getDocument({
       url: `/api/documents/${encodeURIComponent(source)}/file`,
       httpHeaders: { Authorization: `Bearer ${authToken}` },
+      // CVE-2024-4367: pdf.js before 4.2.67 can run script from a crafted font
+      // when eval is allowed. On 3.x, PDF content must never be evaluated.
+      isEvalSupported: false,
     });
     const pdf = await loadingTask.promise;
 
@@ -771,9 +737,5 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function scrollToBottom() {
     messagesViewport.scrollTop = messagesViewport.scrollHeight;
-  }
-
-  function escapeHtml(str) {
-    return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   }
 });

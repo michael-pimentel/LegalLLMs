@@ -655,16 +655,6 @@ select:focus-visible,
   font-weight: 600;
 }
 
-.active-model-tag {
-  background: var(--bg-card);
-  border: 1px solid var(--border-color);
-  font-size: 0.725rem;
-  color: var(--accent-indigo);
-  padding: 0.2rem 0.6rem;
-  border-radius: var(--radius-full);
-  font-weight: 500;
-}
-
 /* Messages Viewport */
 .messages-viewport {
   flex: 1;
@@ -846,39 +836,8 @@ select:focus-visible,
   line-height: 1.6;
 }
 
-/* Tool Trace Accordion */
-.tool-trace-drawer {
-  background: rgba(15, 23, 42, 0.6);
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-sm);
-  overflow: hidden;
-  font-size: 0.8rem;
-}
-
-.tool-trace-header {
-  padding: 0.5rem 0.8rem;
-  background: var(--bg-card);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  cursor: pointer;
-  color: var(--text-secondary);
-  font-weight: 500;
-}
-
-.tool-trace-header:hover {
-  color: var(--text-primary);
-}
-
-.tool-trace-content {
-  padding: 0.6rem 0.8rem;
-  display: flex;
-  flex-direction: column;
-  gap: 0.4rem;
-  border-top: 1px solid var(--border-color);
-  font-family: var(--font-mono);
-  font-size: 0.75rem;
-  color: var(--accent-indigo);
+.text-content.error {
+  color: var(--accent-rose);
 }
 
 /* Citations Bar */
@@ -1355,10 +1314,6 @@ select:focus-visible,
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-  }
-
-  .active-model-tag {
-    display: none;
   }
 
   .messages-viewport {

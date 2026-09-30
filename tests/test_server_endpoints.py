@@ -524,6 +524,55 @@ def test_a_model_that_hallucinates_a_tool_or_bad_arguments_does_not_500_the_requ
     assert [t["tool_name"] for t in res.json()["tool_trace"]] == ["delete_everything", "search_again_with_different_query", "fetch_parent_section"]
 
 
+# --- tool trace: developer-only ---------------------------------------------------------------------
+
+HOSTILE_ARGUMENT = '<img src=x onerror="alert(1)">'
+
+
+def _one_tool_call_then_answer() -> dict:
+    from providers.base import ToolCall
+
+    call = LLMResponse("", [ToolCall("t1", "search_again_with_different_query", {"query": HOSTILE_ARGUMENT})],
+                       stop_reason="tool_use", usage=Usage(50, 10))
+    return make_stubs(anthropic=[call])
+
+
+def test_the_tool_trace_is_returned_outside_production(client, monkeypatch) -> None:
+    monkeypatch.setattr(server, "IS_PRODUCTION", False)
+    _install(monkeypatch, _one_tool_call_then_answer())
+    token = _user_with_upload(client, "trace-dev@example.com")
+
+    res = _chat(client, token)
+
+    assert res.status_code == 200, res.text
+    assert [t["tool_name"] for t in res.json()["tool_trace"]] == ["search_again_with_different_query"]
+
+
+def test_production_omits_the_tool_trace_but_the_log_still_records_the_tool_calls(client, monkeypatch) -> None:
+    monkeypatch.setattr(server, "IS_PRODUCTION", True)
+    _install(monkeypatch, _one_tool_call_then_answer())
+    token = _user_with_upload(client, "trace-prod@example.com")
+
+    res = _chat(client, token)
+
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert "tool_trace" not in body
+    assert body["answer"] == "The term is one year." and body["iterations"] == 2
+    assert "onerror" not in res.text  # model-chosen tool arguments never reach the browser
+    decisions = [r for r in _log_records() if r["event"] == "decision"]
+    assert decisions[0]["tool_names"] == ["search_again_with_different_query"]
+
+
+def test_production_omits_the_tool_trace_when_nothing_is_indexed(client, monkeypatch) -> None:
+    monkeypatch.setattr(server, "IS_PRODUCTION", True)
+    token = _signup(client, "trace-empty@example.com")
+
+    body = _chat(client, token).json()
+
+    assert body["code"] == "no_documents" and "tool_trace" not in body
+
+
 # --- logging ----------------------------------------------------------------------------------------
 
 def test_the_request_log_has_owner_provider_model_tokens_cost_and_latency_but_no_question(client, monkeypatch) -> None:
@@ -759,8 +808,15 @@ def test_uploads_unavailable_is_not_logged_when_a_paid_provider_validates(caplog
     assert not [r for r in caplog.records if "UPLOADS UNAVAILABLE" in r.getMessage()]
 
 
+def test_providers_endpoint_requires_auth(client) -> None:
+    assert client.get("/api/providers").status_code == 401
+    assert client.get("/api/providers", headers=_auth("garbage")).status_code == 401
+
+
 def test_providers_endpoint_lists_only_the_paid_routes(client) -> None:
-    res = client.get("/api/providers")
+    token = _signup(client, "providers@example.com")
+
+    res = client.get("/api/providers", headers=_auth(token))
 
     assert res.status_code == 200
     ids = {p["id"]: p["role"] for p in res.json()["providers"]}
