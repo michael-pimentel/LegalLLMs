@@ -119,14 +119,40 @@ def test_logout_and_every_401_clear_the_token_and_reload() -> None:
 
     end = _function_body(js, "endSession")
     assert "localStorage.removeItem(AUTH_TOKEN_KEY)" in end and "location.reload()" in end
-    assert js.count("localStorage.removeItem(AUTH_TOKEN_KEY)") == 1  # nothing clears it without reloading
+    assert js.count("localStorage.removeItem(AUTH_TOKEN_KEY)") == 1  # only endSession clears it
     assert "endSession({ expired: true })" in _function_body(js, "authFetch")
     assert "endSession({ expired: false })" in js  # logout
+
+
+def test_the_session_reload_cannot_loop() -> None:
+    js = _read("app.js")
+    end = _function_body(js, "endSession")
+
+    # The only reload in the app, and it's behind both guards.
+    assert js.count("location.reload()") == 1
+    guard = end.index("if (tokenCleared && claimSessionReload())")
+    assert guard < end.index("location.reload()")
+    # Guard 1: the token must really be gone before reloading.
+    assert "tokenCleared = localStorage.getItem(AUTH_TOKEN_KEY) === null;" in end
+    # Guard 2: at most one reload per 5 s, remembered across the reload; no storage -> no reload.
+    assert re.search(r"const MIN_MS_BETWEEN_SESSION_RELOADS = 5000;", js)
+    claim = _function_body(js, "claimSessionReload")
+    assert "sessionStorage.getItem(SESSION_RELOAD_AT_KEY)" in claim
+    assert "sessionStorage.setItem(SESSION_RELOAD_AT_KEY" in claim
+    assert "< MIN_MS_BETWEEN_SESSION_RELOADS) return false;" in claim
+    assert re.search(r"catch \(err\) \{\s*return false;\s*\}", claim)
+    # The no-reload fallback still clears the previous user's workspace.
+    assert end.index("wipeWorkspace();") > end.index("location.reload()")
+    wipe = _function_body(js, "wipeWorkspace")
+    for cleared in ("messagesList.replaceChildren()", "modalDocViewport.replaceChildren()",
+                    "pdfTextLayers = []", "setSampleNotice(false)", "setProcessing(false)"):
+        assert cleared in wipe, cleared
 
 
 def test_the_session_expired_notice_is_shown_once() -> None:
     js = _read("app.js")
 
     notice = _function_body(js, "showSessionExpiredNoticeOnce")
-    assert "Your session expired. Please log in again." in notice
+    assert 'const SESSION_EXPIRED_MESSAGE = "Your session expired. Please log in again.";' in js
+    assert "showAuthMessage(SESSION_EXPIRED_MESSAGE)" in notice
     assert "sessionStorage.removeItem(SESSION_EXPIRED_KEY)" in notice

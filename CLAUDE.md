@@ -120,8 +120,19 @@ sample-only user's typed question still goes to the free providers.
 - The bearer token is in localStorage. Logout and every 401 go through `endSession()`,
   which clears it and reloads the page, so no previous user's DOM, inspector content or
   notice survives. A 401 also shows "Your session expired" once on the login screen.
-- `ENV=production` omits `tool_trace` from `/api/chat` (it's model output; the JSONL log
-  keeps tool names). `/api/providers` requires auth; the UI doesn't call it.
+  Loop guard: no reload if the token didn't clear or the tab reloaded for this < 5 s ago
+  (sessionStorage); then `wipeWorkspace()` clears the page in place instead.
+- `authFetch` never settles on a 401, so callers' `finally` blocks don't run then: reset
+  UI state that must survive a 401 in `wipeWorkspace()`, not in `finally`.
+
+## ENV (fails safe)
+- Only `ENV=development` (exact match) enables developer-only surface: `tool_trace` in
+  `/api/chat` responses (model output; the JSONL log keeps tool names either way) and
+  `/docs`, `/redoc`, `/openapi.json`. Missing, blank or anything else = production. The
+  startup config line logs `env=`. `.env.example` sets development; never set it on
+  Render. `tests/test_server_endpoints.py` pins `ENV=production`; tests needing dev
+  behavior monkeypatch `server.IS_PRODUCTION`.
+- `/api/providers` requires auth; the UI doesn't call it.
 
 ## Commands
 - Setup (Windows): `python -m venv .venv`, `.venv\Scripts\activate`,
@@ -153,7 +164,7 @@ sample-only user's typed question still goes to the free providers.
   stay uncommitted until a build passes. Phase 3, rest — self-hosted pdf.js and fonts,
   CSP and security headers, no /docs in production, frontend correctness and UX fixes,
   opt-in X-Forwarded-For trust, untrusted-chunk framing. Phase 4 — tests, `render.yaml`
-  (must set `ENV=production`), `DEPLOY.md`. Phase 5 — deploy and verify.
+  (leave `ENV` unset or `production`), `DEPLOY.md`. Phase 5 — deploy and verify.
 - Still open from AUDIT.md: no OCR, DOCX tables dropped, stale chunks on re-upload,
   filename-stem collisions, strict UTF-8 .txt, no document/account deletion, no
   password reset, backups not scripted.

@@ -42,8 +42,15 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("legalllms")
 
-# ENV=production turns off developer-only surface area (see ChatResponse.tool_trace).
-IS_PRODUCTION = os.getenv("ENV", "").strip().lower() == "production"
+
+def _resolve_env_mode(value: str | None) -> str:
+    """Fails safe: only ENV=development (exact match) turns on developer-only surface
+    area (the tool trace in /api/chat, /docs). Missing, blank or anything else is
+    production, so a typo on the deployed service can't expose it."""
+    return "development" if value == "development" else "production"
+
+
+IS_PRODUCTION = _resolve_env_mode(os.getenv("ENV")) == "production"
 
 # --- Providers, routing policy and cost controls -------------------------------------
 #
@@ -72,9 +79,10 @@ def _log_startup_config() -> None:
         for pid in paid
     )
     logger.info(
-        "startup config: primary=%s fallback=%s sample_providers=%s models=[%s] paid_prices_usd_per_mtok_in/out=[%s] "
+        "startup config: env=%s primary=%s fallback=%s sample_providers=%s models=[%s] paid_prices_usd_per_mtok_in/out=[%s] "
         "global_daily_spend_cap_usd=%s user_daily_token_budget=%s request_token_ceiling=%s max_output_tokens=%s "
         "agent_max_iterations=%s agent_deadline_seconds=%s max_question_chars=%s",
+        "production" if IS_PRODUCTION else "development",
         routing_config.primary or "-", routing_config.fallback or "-", ",".join(routing_config.sample) or "-",
         models or "-", prices or "-",
         usage_limiter.global_daily_spend_cap_usd, usage_limiter.user_daily_token_budget,
@@ -151,6 +159,18 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# The API docs exist only with ENV=development. Gated per request (rather than by
+# passing docs_url=None to FastAPI) so the tests can exercise both modes.
+DEV_ONLY_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"})
+
+
+@app.middleware("http")
+async def _hide_api_docs_outside_development(request: Request, call_next):
+    if IS_PRODUCTION and request.url.path in DEV_ONLY_PATHS:
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    return await call_next(request)
+
 
 DATA_DIR = Path(os.getenv("DATA_FOLDER", "./data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -230,8 +250,8 @@ class ChatResponse(BaseModel):
     incomplete: bool
     iterations: int
     # The model's tool calls with their arguments verbatim: model output, which
-    # contract text can steer. Returned for local debugging only; with
-    # ENV=production the key is omitted (the JSONL log still records tool names).
+    # contract text can steer. Returned only with ENV=development; otherwise the
+    # key is omitted (the JSONL log still records tool names).
     tool_trace: Optional[List[ToolTraceItem]] = Field(default=None, exclude_if=lambda v: v is None)
     provider: str
     model: str

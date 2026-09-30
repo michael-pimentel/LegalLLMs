@@ -18,6 +18,9 @@ os.environ["DATA_FOLDER"] = str(_TEST_DIR / "data")
 os.environ["CHROMA_PERSIST_DIR"] = str(_TEST_DIR / "chroma_db")
 os.environ["AUTH_DB_PATH"] = str(_TEST_DIR / "auth.db")
 os.environ["AGENT_LOG_PATH"] = str(_TEST_DIR / "agent_trace.jsonl")
+# The fail-safe default, pinned so a developer's .env can't change it. Tests that need
+# development behavior monkeypatch `server.IS_PRODUCTION`.
+os.environ["ENV"] = "production"
 
 import pytest
 from fastapi.testclient import TestClient
@@ -516,6 +519,7 @@ def test_a_model_that_hallucinates_a_tool_or_bad_arguments_does_not_500_the_requ
         ToolCall("t3", "fetch_parent_section", {"chunk_id": None}),
     ], stop_reason="tool_use", usage=Usage(50, 10))
     _install(monkeypatch, make_stubs(anthropic=[bad_calls]))
+    monkeypatch.setattr(server, "IS_PRODUCTION", False)  # the trace is only returned in development
     token = _user_with_upload(client, "badtool@example.com")
 
     res = _chat(client, token)
@@ -524,7 +528,38 @@ def test_a_model_that_hallucinates_a_tool_or_bad_arguments_does_not_500_the_requ
     assert [t["tool_name"] for t in res.json()["tool_trace"]] == ["delete_everything", "search_again_with_different_query", "fetch_parent_section"]
 
 
-# --- tool trace: developer-only ---------------------------------------------------------------------
+# --- ENV mode and the developer-only tool trace ------------------------------------------------------
+
+@pytest.mark.parametrize("value, mode", [
+    (None, "production"),            # missing
+    ("", "production"),              # blank
+    ("   ", "production"),
+    ("prod", "production"),          # unknown
+    ("staging", "production"),
+    ("Development", "production"),   # exact match only
+    ("development ", "production"),
+    ("production", "production"),
+    ("development", "development"),
+])
+def test_env_fails_safe_to_production_unless_exactly_development(value, mode) -> None:
+    assert server._resolve_env_mode(value) == mode
+
+
+def test_the_suite_runs_in_the_fail_safe_production_mode() -> None:
+    assert server.IS_PRODUCTION is True
+
+
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])
+def test_api_docs_are_404_in_production(client, path) -> None:
+    assert client.get(path).status_code == 404
+
+
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])
+def test_api_docs_are_served_in_development(client, monkeypatch, path) -> None:
+    monkeypatch.setattr(server, "IS_PRODUCTION", False)
+
+    assert client.get(path).status_code == 200
+
 
 HOSTILE_ARGUMENT = '<img src=x onerror="alert(1)">'
 
@@ -781,12 +816,22 @@ def test_startup_config_is_logged_with_the_effective_values_and_no_keys(monkeypa
         server._log_startup_config()
 
     [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("startup config:")]
-    for expected in ("primary=anthropic", "fallback=-", "sample_providers=groq,nvidia,cerebras",
+    for expected in ("env=production", "primary=anthropic", "fallback=-", "sample_providers=groq,nvidia,cerebras",
                      "anthropic=claude-test", "anthropic=3/15", "global_daily_spend_cap_usd=0.65",
                      "user_daily_token_budget=100000"):
         assert expected in line, expected
     for key in KEYS:
         assert key not in line
+
+
+def test_startup_config_logs_development_mode_when_enabled(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(server, "IS_PRODUCTION", False)
+
+    with caplog.at_level(logging.INFO, logger="legalllms"):
+        server._log_startup_config()
+
+    [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("startup config:")]
+    assert line.startswith("startup config: env=development ")
 
 
 def test_uploads_unavailable_is_logged_once_at_startup_when_no_paid_provider_validates(caplog) -> None:

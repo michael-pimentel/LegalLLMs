@@ -1,6 +1,9 @@
 const AUTH_TOKEN_KEY = "legalllms_token";
 // sessionStorage flag set when a 401 ends the session, so the login screen can say why once.
 const SESSION_EXPIRED_KEY = "legalllms_session_expired";
+// sessionStorage timestamp of the last session-ending reload (see endSession's loop guard).
+const SESSION_RELOAD_AT_KEY = "legalllms_session_reload_at";
+const MIN_MS_BETWEEN_SESSION_RELOADS = 5000;
 
 document.addEventListener("DOMContentLoaded", () => {
   const authScreen = document.getElementById("authScreen");
@@ -68,19 +71,83 @@ document.addEventListener("DOMContentLoaded", () => {
     authScreen.style.display = "flex";
   }
 
+  const SESSION_EXPIRED_MESSAGE = "Your session expired. Please log in again.";
+  const TOKEN_NOT_CLEARED_MESSAGE =
+    "We couldn't clear your session from this browser. Close this tab before anyone else uses it.";
+
   // Logout and every 401 end the session the same way: drop the token and reload,
   // so nothing from the previous user (messages, the inspector's text or PDF
   // canvas, pdfTextLayers, the sample notice) survives into the next login.
+  // It does NOT reload when that can't help or could loop: if the token is still
+  // there after clearing it, or if this tab already reloaded for this in the last
+  // 5 seconds. Then it wipes the workspace in place and shows the login screen.
   function endSession({ expired }) {
-    localStorage.removeItem(AUTH_TOKEN_KEY);
-    if (expired) {
-      try {
-        sessionStorage.setItem(SESSION_EXPIRED_KEY, "1");
-      } catch (err) {
-        // Storage can be unavailable (some private modes); the notice is optional.
-      }
+    authToken = null;
+    let tokenCleared = false;
+    try {
+      localStorage.removeItem(AUTH_TOKEN_KEY);
+      tokenCleared = localStorage.getItem(AUTH_TOKEN_KEY) === null;
+    } catch (err) {
+      tokenCleared = false;
     }
-    location.reload();
+
+    if (tokenCleared && claimSessionReload()) {
+      if (expired) {
+        try {
+          sessionStorage.setItem(SESSION_EXPIRED_KEY, "1");
+        } catch (err) {
+          // The notice is optional.
+        }
+      }
+      location.reload();
+      return;
+    }
+
+    wipeWorkspace();
+    setAuthMode("login");
+    showAuthScreen();
+    if (!tokenCleared) showAuthMessage(TOKEN_NOT_CLEARED_MESSAGE);
+    else if (expired) showAuthMessage(SESSION_EXPIRED_MESSAGE);
+  }
+
+  // At most one session-ending reload per 5 s, tracked in sessionStorage so it
+  // survives the reload. If sessionStorage is unusable, don't risk a loop.
+  function claimSessionReload() {
+    try {
+      const last = Number(sessionStorage.getItem(SESSION_RELOAD_AT_KEY)) || 0;
+      const now = Date.now();
+      if (now - last < MIN_MS_BETWEEN_SESSION_RELOADS) return false;
+      sessionStorage.setItem(SESSION_RELOAD_AT_KEY, String(now));
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  // endSession()'s no-reload fallback: remove everything the previous user could
+  // have left on screen or in memory, and reset in-flight UI state (authFetch's
+  // 401 promise never settles, so the callers' finally blocks won't do it).
+  function wipeWorkspace() {
+    messagesList.replaceChildren();
+    welcomeCard.style.display = "flex";
+    documentList.replaceChildren();
+    totalChunkBadge.textContent = "0 Chunks";
+    setSampleNotice(false);
+    citationModal.classList.remove("active");
+    modalChunkId.textContent = "";
+    modalSectionTitle.textContent = "";
+    modalSourceDoc.textContent = "";
+    modalChunkNav.replaceChildren();
+    modalDocViewport.replaceChildren();
+    pdfTextLayers = [];
+    questionInput.value = "";
+    setProcessing(false);
+    trySampleBtn.disabled = false;
+  }
+
+  function showAuthMessage(text) {
+    authError.textContent = text;
+    authError.style.display = "block";
   }
 
   // Shows "session expired" on the login screen once after a 401, then forgets it.
@@ -92,10 +159,7 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch (err) {
       return;
     }
-    if (expired) {
-      authError.textContent = "Your session expired. Please log in again.";
-      authError.style.display = "block";
-    }
+    if (expired) showAuthMessage(SESSION_EXPIRED_MESSAGE);
   }
 
   const authSubmitLabel = authSubmitBtn.querySelector(".btn-label");
@@ -178,9 +242,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
   sidebarBackdrop.addEventListener("click", closeSidebar);
 
-  // Wraps fetch() with the bearer token. A 401 (missing/expired session) ends the
-  // session and reloads to the login screen; the returned promise never settles, so
-  // callers don't render an error (or an alert) into a page that's being replaced.
+  // Wraps fetch() with the bearer token.
+  //
+  // On a 401 (missing/expired session) it calls endSession() and returns a promise
+  // that NEVER settles. Why: the page is about to reload to the login screen, and a
+  // rejected promise would let the caller render an error bubble, alert() or retry
+  // into that dying page (or into the next user's session, if the reload is
+  // skipped). The price: on a 401 the caller's then/catch AND finally blocks never
+  // run. So callers must not rely on `finally` to reset UI state for the 401 case;
+  // anything that must be reset then belongs in wipeWorkspace(), which endSession()
+  // runs when it can't reload.
   async function authFetch(url, options = {}) {
     const headers = { ...(options.headers || {}), Authorization: `Bearer ${authToken}` };
     const res = await fetch(url, { ...options, headers });
