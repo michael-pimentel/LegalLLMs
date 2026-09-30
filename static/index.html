@@ -4,11 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>LegalLLMs — Contract Intelligence Assistant</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500&family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/style.css" />
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <script src="/static/vendor/pdfjs/pdf.min.js"></script>
 </head>
 <body>
   <!-- Auth Gate -->
@@ -78,7 +75,7 @@
           </button>
         </form>
 
-        <div class="auth-error" id="authError" style="display: none;"></div>
+        <div class="auth-error" id="authError" hidden></div>
 
         <p class="auth-toggle">
           <span id="authToggleText">Don't have an account?</span>
@@ -92,7 +89,7 @@
     </div>
   </div>
 
-  <div class="app-layout" id="appLayout" style="display: none;">
+  <div class="app-layout" id="appLayout" hidden>
     <!-- Mobile sidebar backdrop -->
     <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
 

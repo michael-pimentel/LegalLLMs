@@ -1,0 +1,3 @@
+# Browser smoke test (scripts/e2e_smoke.py) only. Not part of the app image or the
+# default pytest run; install into a separate venv (see CLAUDE.md > Commands).
+playwright==1.63.0

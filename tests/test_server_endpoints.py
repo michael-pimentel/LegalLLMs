@@ -18,9 +18,10 @@ os.environ["DATA_FOLDER"] = str(_TEST_DIR / "data")
 os.environ["CHROMA_PERSIST_DIR"] = str(_TEST_DIR / "chroma_db")
 os.environ["AUTH_DB_PATH"] = str(_TEST_DIR / "auth.db")
 os.environ["AGENT_LOG_PATH"] = str(_TEST_DIR / "agent_trace.jsonl")
-# The fail-safe default, pinned so a developer's .env can't change it. Tests that need
-# development behavior monkeypatch `server.IS_PRODUCTION`.
+# The fail-safe defaults, pinned so a developer's .env can't change them. Tests that need
+# other behavior monkeypatch `server.IS_PRODUCTION` / `server.CSP_REPORT_ONLY`.
 os.environ["ENV"] = "production"
+os.environ["CSP_REPORT_ONLY"] = "false"
 
 import pytest
 from fastapi.testclient import TestClient
@@ -561,6 +562,81 @@ def test_api_docs_are_served_in_development(client, monkeypatch, path) -> None:
     assert client.get(path).status_code == 200
 
 
+# --- security headers and the CSP -------------------------------------------------------------------
+
+EXPECTED_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; "
+    "img-src 'self' data: blob:; worker-src 'self'; connect-src 'self'; object-src 'none'; "
+    "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+)
+
+
+def _responses_of_every_kind(client, email: str) -> dict:
+    token = _signup(client, email)
+    return {
+        "html page": client.get("/"),
+        "static js": client.get("/static/app.js"),
+        "vendored pdf.js": client.get("/static/vendor/pdfjs/pdf.min.js"),
+        "font": client.get("/static/vendor/fonts/inter-latin-400-normal.woff2"),
+        "api json": client.get("/api/documents", headers=_auth(token)),
+        "public health": client.get("/api/health"),
+        "api 401": client.get("/api/documents"),
+        "api 422": _chat(client, token, ""),
+        "missing static 404": client.get("/static/nope.js"),
+        "hidden docs 404": client.get("/docs"),
+    }
+
+
+def test_every_response_carries_the_enforced_csp_and_security_headers(client) -> None:
+    for kind, res in _responses_of_every_kind(client, "headers@example.com").items():
+        assert res.headers.get("content-security-policy") == EXPECTED_CSP, kind
+        assert "content-security-policy-report-only" not in res.headers, kind
+        assert res.headers.get("x-content-type-options") == "nosniff", kind
+        assert res.headers.get("referrer-policy") == "no-referrer", kind
+
+
+@pytest.mark.parametrize("path, content_type", [
+    ("/static/app.js", "text/javascript"),
+    ("/static/vendor/pdfjs/pdf.min.js", "text/javascript"),
+    ("/static/vendor/pdfjs/pdf.worker.min.js", "text/javascript"),
+    ("/static/style.css", "text/css"),
+    ("/static/vendor/fonts/inter-latin-400-normal.woff2", "font/woff2"),
+    ("/static/vendor/fonts/fira-code-latin-ext-600-normal.woff2", "font/woff2"),
+])
+def test_static_assets_are_served_with_types_that_survive_nosniff(client, path, content_type) -> None:
+    res = client.get(path)
+
+    assert res.status_code == 200
+    assert res.headers["content-type"].split(";")[0] == content_type
+
+
+def test_the_csp_never_allows_inline_code_eval_or_other_origins() -> None:
+    assert server.CONTENT_SECURITY_POLICY == EXPECTED_CSP
+    for loosening in ("unsafe-inline", "unsafe-eval", "unsafe-hashes", "http:", "https:", "*"):
+        assert loosening not in server.CONTENT_SECURITY_POLICY, loosening
+
+
+def test_report_only_mode_sends_the_same_policy_under_the_report_only_header(client, monkeypatch) -> None:
+    monkeypatch.setattr(server, "CSP_REPORT_ONLY", True)
+
+    for kind, res in _responses_of_every_kind(client, "headers-ro@example.com").items():
+        assert res.headers.get("content-security-policy-report-only") == EXPECTED_CSP, kind
+        assert "content-security-policy" not in res.headers, kind
+        assert res.headers.get("x-content-type-options") == "nosniff", kind
+
+
+@pytest.mark.parametrize("value, report_only", [
+    (None, False), ("", False), ("false", False), ("no", False), ("1", False),  # fail toward enforcing
+    ("true", True), ("TRUE", True), (" true ", True),
+])
+def test_csp_report_only_is_opt_in(value, report_only) -> None:
+    assert server._csp_report_only(value) is report_only
+
+
+def test_the_suite_runs_with_the_csp_enforced() -> None:
+    assert server.CSP_REPORT_ONLY is False
+
+
 HOSTILE_ARGUMENT = '<img src=x onerror="alert(1)">'
 
 
@@ -816,7 +892,7 @@ def test_startup_config_is_logged_with_the_effective_values_and_no_keys(monkeypa
         server._log_startup_config()
 
     [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("startup config:")]
-    for expected in ("env=production", "primary=anthropic", "fallback=-", "sample_providers=groq,nvidia,cerebras",
+    for expected in ("env=production", "csp=enforced", "primary=anthropic", "fallback=-", "sample_providers=groq,nvidia,cerebras",
                      "anthropic=claude-test", "anthropic=3/15", "global_daily_spend_cap_usd=0.65",
                      "user_daily_token_budget=100000"):
         assert expected in line, expected

@@ -7,3 +7,4 @@ logs/
 auth.db
 data/sample legal documents.pdf
 data/test_upload.txt
+.venv-e2e/

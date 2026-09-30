@@ -2,12 +2,15 @@
 read static/*.{js,html,css} as text and assert the security-relevant shape."""
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 
 import pytest
 
 STATIC = Path(__file__).resolve().parent.parent / "static"
+VENDOR = STATIC / "vendor"
+VENDOR_META = {"SHA256SUMS", "README.md", ".gitattributes"}
 
 
 def _read(name: str) -> str:
@@ -156,3 +159,76 @@ def test_the_session_expired_notice_is_shown_once() -> None:
     assert 'const SESSION_EXPIRED_MESSAGE = "Your session expired. Please log in again.";' in js
     assert "showAuthMessage(SESSION_EXPIRED_MESSAGE)" in notice
     assert "sessionStorage.removeItem(SESSION_EXPIRED_KEY)" in notice
+
+
+# --- CSP readiness: nothing inline, nothing from another origin ----------------------------------------
+
+def test_the_page_has_no_inline_code_or_styles() -> None:
+    html = _read("index.html")
+
+    assert not re.search(r"\sstyle\s*=", html, re.I)
+    assert "<style" not in html.lower()
+    assert not re.search(r"\son[a-z]+\s*=", html, re.I)
+    assert "javascript:" not in html.lower()
+    scripts = re.findall(r"<script\b([^>]*)>(.*?)</script>", html, re.S | re.I)
+    assert scripts and all("src=" in attrs and not body.strip() for attrs, body in scripts)
+
+
+def test_app_js_puts_no_style_attributes_in_markup() -> None:
+    # style="" in parsed markup is blocked by style-src 'self'; el.style.x (CSSOM) is not.
+    assert "style=" not in _read("app.js")
+
+
+def test_nothing_is_loaded_from_another_origin() -> None:
+    html = _read("index.html")
+
+    for name in ("index.html", "style.css", "app.js"):
+        assert not re.search(r"https?://|//cdn|googleapis|gstatic", _read(name)), name
+    assert re.findall(r'<script[^>]*\bsrc="([^"]+)"', html) == ["/static/vendor/pdfjs/pdf.min.js", "/static/app.js"]
+    assert re.findall(r'<link[^>]*\bhref="([^"]+)"', html) == ["/static/style.css"]
+    assert '"/static/vendor/pdfjs/pdf.worker.min.js"' in _read("app.js")  # same-origin worker, no blob:
+
+
+def test_css_imports_nothing_and_every_font_url_is_vendored() -> None:
+    css = _read("style.css")
+
+    assert "@import" not in css
+    urls = re.findall(r"url\(\s*[\"']?([^\"')]+)", css)
+    assert urls
+    for url in urls:
+        assert url.startswith("vendor/fonts/") and (STATIC / url).is_file(), url
+
+
+def test_inter_is_self_hosted_in_exactly_the_weights_the_css_uses() -> None:
+    css = _read("style.css")
+    faces = re.findall(r"@font-face\s*\{(.*?)\}", css, re.S)
+    inter = {int(re.search(r"font-weight:\s*(\d+)", f).group(1)) for f in faces if "'Inter'" in f}
+    rules = re.sub(r"@font-face\s*\{.*?\}", "", css, flags=re.S)
+
+    assert inter == {400} | {int(w) for w in re.findall(r"font-weight:\s*(\d+)", rules)}
+
+
+def test_the_hidden_attribute_beats_component_display_rules() -> None:
+    assert re.search(r"\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}", _read("style.css"))
+
+
+# --- vendored assets ------------------------------------------------------------------------------------
+
+def test_vendored_files_match_their_pinned_hashes() -> None:
+    pinned = {}
+    for line in (VENDOR / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+        digest, path = line.split("  ", 1)
+        pinned[path] = digest
+    on_disk = {p.relative_to(VENDOR).as_posix() for p in VENDOR.rglob("*") if p.is_file()} - VENDOR_META
+
+    assert set(pinned) == on_disk
+    for path, digest in pinned.items():
+        assert hashlib.sha256((VENDOR / path).read_bytes()).hexdigest() == digest, path
+
+
+def test_vendored_pdfjs_is_3_11_174_with_its_license() -> None:
+    for name in ("pdf.min.js", "pdf.worker.min.js"):
+        assert '"3.11.174"' in (VENDOR / "pdfjs" / name).read_text(encoding="utf-8"), name
+    assert "Apache License" in (VENDOR / "pdfjs" / "LICENSE").read_text(encoding="utf-8")
+    for license_file in ("LICENSE-Inter.txt", "LICENSE-FiraCode.txt"):
+        assert "SIL OPEN FONT LICENSE" in (VENDOR / "fonts" / license_file).read_text(encoding="utf-8").upper()

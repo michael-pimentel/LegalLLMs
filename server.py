@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import mimetypes
 import os
 import shutil
 import time
@@ -79,10 +80,11 @@ def _log_startup_config() -> None:
         for pid in paid
     )
     logger.info(
-        "startup config: env=%s primary=%s fallback=%s sample_providers=%s models=[%s] paid_prices_usd_per_mtok_in/out=[%s] "
+        "startup config: env=%s csp=%s primary=%s fallback=%s sample_providers=%s models=[%s] paid_prices_usd_per_mtok_in/out=[%s] "
         "global_daily_spend_cap_usd=%s user_daily_token_budget=%s request_token_ceiling=%s max_output_tokens=%s "
         "agent_max_iterations=%s agent_deadline_seconds=%s max_question_chars=%s",
         "production" if IS_PRODUCTION else "development",
+        "report-only" if CSP_REPORT_ONLY else "enforced",
         routing_config.primary or "-", routing_config.fallback or "-", ",".join(routing_config.sample) or "-",
         models or "-", prices or "-",
         usage_limiter.global_daily_spend_cap_usd, usage_limiter.user_daily_token_budget,
@@ -170,6 +172,38 @@ async def _hide_api_docs_outside_development(request: Request, call_next):
     if IS_PRODUCTION and request.url.path in DEV_ONLY_PATHS:
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
     return await call_next(request)
+
+
+# Everything the page loads is served from this origin (static/vendor holds pdf.js and
+# the fonts), so the policy is 'self' only: no 'unsafe-inline', no 'unsafe-eval'.
+# (With ENV=development, /docs loads Swagger UI from a CDN, so it renders blank unless
+# CSP_REPORT_ONLY=true.)
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; "
+    "img-src 'self' data: blob:; worker-src 'self'; connect-src 'self'; object-src 'none'; "
+    "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+)
+
+
+def _csp_report_only(value: str | None) -> bool:
+    """CSP_REPORT_ONLY=true sends the policy as Content-Security-Policy-Report-Only
+    (violations only show in the browser console). Missing or anything else enforces it."""
+    return (value or "").strip().lower() == "true"
+
+
+CSP_REPORT_ONLY = _csp_report_only(os.getenv("CSP_REPORT_ONLY"))
+
+
+# Registered after the docs gate, so it wraps it: every response gets these headers,
+# including static files, API errors and that 404.
+@app.middleware("http")
+async def _security_headers(request: Request, call_next):
+    response = await call_next(request)
+    csp_header = "Content-Security-Policy-Report-Only" if CSP_REPORT_ONLY else "Content-Security-Policy"
+    response.headers[csp_header] = CONTENT_SECURITY_POLICY
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 DATA_DIR = Path(os.getenv("DATA_FOLDER", "./data"))
@@ -656,7 +690,13 @@ def chat_endpoint(req: ChatRequest, owner: str = Depends(auth.get_current_user))
     )
 
 
-# Serve static web frontend files
+# Serve static web frontend files. StaticFiles takes Content-Type from `mimetypes`,
+# which varies by platform (this Python has no .woff2; the Windows registry can map .js
+# to text/plain), and with X-Content-Type-Options: nosniff a wrong type blocks the
+# script. Pin the types the page needs.
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
+mimetypes.add_type("font/woff2", ".woff2")
 static_dir = Path(__file__).parent / "static"
 static_dir.mkdir(exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")

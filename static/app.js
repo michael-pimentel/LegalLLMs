@@ -54,21 +54,21 @@ document.addEventListener("DOMContentLoaded", () => {
 
   if (window.pdfjsLib) {
     pdfjsLib.GlobalWorkerOptions.workerSrc =
-      "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+      "/static/vendor/pdfjs/pdf.worker.min.js"; // same origin: a real worker, no blob: wrapper
   }
 
   // --- Auth Gate ---
 
   function showApp() {
-    authScreen.style.display = "none";
-    appLayout.style.display = "flex";
+    authScreen.hidden = true;
+    appLayout.hidden = false;
     initDocuments();
     questionInput.focus();
   }
 
   function showAuthScreen() {
-    appLayout.style.display = "none";
-    authScreen.style.display = "flex";
+    appLayout.hidden = true;
+    authScreen.hidden = false;
   }
 
   const SESSION_EXPIRED_MESSAGE = "Your session expired. Please log in again.";
@@ -147,7 +147,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function showAuthMessage(text) {
     authError.textContent = text;
-    authError.style.display = "block";
+    authError.hidden = false;
   }
 
   // Shows "session expired" on the login screen once after a 401, then forgets it.
@@ -166,7 +166,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function setAuthMode(mode) {
     authMode = mode;
-    authError.style.display = "none";
+    authError.hidden = true;
     if (mode === "signup") {
       authTitle.textContent = "Sign up";
       authSubmitLabel.textContent = "Sign up";
@@ -188,7 +188,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   authForm.addEventListener("submit", async (e) => {
     e.preventDefault();
-    authError.style.display = "none";
+    authError.hidden = true;
     authSubmitBtn.disabled = true;
     authSubmitBtn.classList.add("loading");
 
@@ -208,8 +208,7 @@ document.addEventListener("DOMContentLoaded", () => {
       authForm.reset();
       showApp();
     } catch (err) {
-      authError.textContent = err.message;
-      authError.style.display = "block";
+      showAuthMessage(err.message);
     } finally {
       authSubmitBtn.disabled = false;
       authSubmitBtn.classList.remove("loading");

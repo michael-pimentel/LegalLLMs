@@ -125,6 +125,20 @@ sample-only user's typed question still goes to the free providers.
 - `authFetch` never settles on a 401, so callers' `finally` blocks don't run then: reset
   UI state that must survive a 401 in `wipeWorkspace()`, not in `finally`.
 
+## CSP and security headers (`server.py` middleware, every response)
+- `Content-Security-Policy`: `'self'` only; no `'unsafe-inline'`, no `'unsafe-eval'`
+  (exact string in `CONTENT_SECURITY_POLICY`), plus `X-Content-Type-Options: nosniff` and
+  `Referrer-Policy: no-referrer`. `CSP_REPORT_ONLY=true` sends it as `...-Report-Only`
+  (diagnostic only); missing or anything else enforces. Startup line logs `csp=`.
+- So: no inline `<script>`, no `on*=` handlers, no `style="..."` in HTML or in markup
+  strings (use classes or the `hidden` attribute; `el.style.x = ...` is fine), and
+  nothing from another origin. pdf.js 3.11.174 and the Inter / Fira Code woff2 files are
+  vendored in `static/vendor/` (provenance in its README, bytes pinned in `SHA256SUMS`,
+  `-text` in its `.gitattributes`). The pdf.js worker is same-origin (no `blob:`).
+- `server.py` pins MIME types for .js/.css/.woff2: with `nosniff`, a wrong type
+  (platform `mimetypes` varies) would block the script.
+- Loosening the policy needs the owner's say-so. Check with `scripts/e2e_smoke.py`.
+
 ## ENV (fails safe)
 - Only `ENV=development` (exact match) enables developer-only surface: `tool_trace` in
   `/api/chat` responses (model output; the JSONL log keeps tool names either way) and
@@ -148,6 +162,16 @@ sample-only user's typed question still goes to the free providers.
 - Manual live scripts (need keys, may cost money, not collected by pytest):
   `tests/smoke_*.py`. `tests/cross_provider_eval.py` is broken (`AgentLoop` now requires
   `owner=`).
+- Browser smoke test (manual, not in the pytest run; own venv, never in
+  `requirements.txt`): `python -m venv .venv-e2e`,
+  `.venv-e2e\Scripts\pip install -r requirements-e2e.txt`,
+  `.venv-e2e\Scripts\python -m playwright install chromium`. Start the server (point
+  `AUTH_DB_PATH` / `CHROMA_PERSIST_DIR` / `DATA_FOLDER` / `AGENT_LOG_PATH` at a scratch
+  dir), then `.venv-e2e\Scripts\python scripts/e2e_smoke.py --base-url
+  http://localhost:8000 [--pdf path]`. Signs up one throwaway user, loads the sample,
+  uploads and opens a PDF in the inspector, logs out; fails on any CSP violation,
+  console error, page error, alert() or foreign request. Asks no questions (no LLM
+  calls); blank the provider keys in the server's env to avoid even startup probes.
 - Shell: Windows with Git Bash and PowerShell. Scripts that run in Linux (`*.sh`,
   `Dockerfile`) must stay LF.
 
@@ -158,12 +182,13 @@ sample-only user's typed question still goes to the free providers.
   config line, spend cap compared in whole micro-dollars (pilot: $0.65/day, 100k
   tokens/user/day, uploads -> Anthropic Haiku only). Phase 3, frontend step 1 — both
   XSS paths closed (tool-trace drawer removed, pdf.js eval off), token hygiene on
-  logout/401, auth on `/api/providers`.
+  logout/401, auth on `/api/providers`, fail-safe ENV. Step 2 — vendored pdf.js and
+  fonts, enforced CSP + security headers, no /docs outside development, e2e smoke script.
 - Next: Phase 0.6 — real Docker build, then commit the Docker files (`Dockerfile`,
   `docker-entrypoint.sh`, requirements split, `.dockerignore`, `.gitattributes`), which
-  stay uncommitted until a build passes. Phase 3, rest — self-hosted pdf.js and fonts,
-  CSP and security headers, no /docs in production, frontend correctness and UX fixes,
-  opt-in X-Forwarded-For trust, untrusted-chunk framing. Phase 4 — tests, `render.yaml`
+  stay uncommitted until a build passes (`.dockerignore` should also exclude `scripts/`
+  and `.venv-e2e`). Phase 3, rest — frontend correctness and UX fixes, opt-in
+  X-Forwarded-For trust, untrusted-chunk framing. Phase 4 — tests, `render.yaml`
   (leave `ENV` unset or `production`), `DEPLOY.md`. Phase 5 — deploy and verify.
 - Still open from AUDIT.md: no OCR, DOCX tables dropped, stale chunks on re-upload,
   filename-stem collisions, strict UTF-8 .txt, no document/account deletion, no
