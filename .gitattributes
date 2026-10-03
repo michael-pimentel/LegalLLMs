@@ -1,0 +1,9 @@
+# The shell entrypoint and Dockerfile run on Linux; a CRLF checkout on Windows
+# would break them (`/bin/sh^M: bad interpreter`). Force LF for these.
+*.sh text eol=lf
+Dockerfile text eol=lf
+.dockerignore text eol=lf
+requirements*.txt text eol=lf
+
+# Windows batch files need CRLF (cmd can mis-parse labels and goto in LF files).
+*.bat text eol=crlf

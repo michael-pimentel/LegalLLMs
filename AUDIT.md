@@ -410,3 +410,8 @@ the whole document; 59 of its 60 pages are scans with only a 12-word text overla
 - **No paid fallback provider for uploads.** The pilot `.env` sets only `PRIMARY_PROVIDER=anthropic`
   (no `FALLBACK_PROVIDER`, no OpenAI/DeepSeek key), so any Anthropic outage, rate limit or billing
   stop makes every upload question fail with `unavailable`. Add a second paid vendor with prices set.
+- **Image size (2.52 GB).** torch CPU is 750 MB of a 1.7 GB dependency layer. Running the same
+  all-MiniLM-L6-v2 through ONNX (onnxruntime is already installed as a chromadb dependency) would
+  drop torch, transformers and sentence-transformers (~1 GB) but changes the embedding stack, so it
+  needs a re-embed (pairs with C3). Smaller: chromadb's unused kubernetes (82 MB) and onnxruntime
+  (57 MB, if ONNX isn't adopted) could be removed after install, once tested.

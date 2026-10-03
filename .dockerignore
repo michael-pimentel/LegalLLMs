@@ -1,0 +1,42 @@
+# Keep secrets and local state out of the build context (and therefore out of
+# every image layer). Mirrors .gitignore plus things git tracks but the image
+# doesn't need.
+
+# Secrets / environment
+.env
+.env.*
+
+# Local runtime state
+auth.db*
+*.sqlite3
+chroma_db
+logs
+
+# User data. Everything under data/ is excluded EXCEPT the bundled sample
+# contract, which server.py serves from data/service_agreement.txt
+# (POST /api/sample-contract). Excluding it too would break "Try a sample contract".
+data/*
+!data/service_agreement.txt
+
+# Dev environment, VCS and tooling
+.venv
+venv
+.git
+.gitignore
+.gitattributes
+.claude
+__pycache__
+**/__pycache__
+*.pyc
+.pytest_cache
+
+# Not needed at runtime
+tests
+scripts
+.venv-e2e
+requirements-dev.txt
+requirements-e2e.txt
+pytest.ini
+*.md
+Dockerfile
+.dockerignore

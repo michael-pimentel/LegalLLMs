@@ -1,0 +1,12 @@
+# Development and test-only dependencies. Production images install
+# requirements.txt only. Local setup:  pip install -r requirements-dev.txt
+-r requirements.txt
+
+pytest==9.1.1
+iniconfig==2.3.0   # pytest dependency
+pluggy==1.6.0      # pytest dependency
+
+# Not imported anywhere in the repo; kept in dev (not prod) so the local
+# environment still matches the previous full freeze.
+reportlab==5.0.0
+pillow==12.3.0     # reportlab dependency

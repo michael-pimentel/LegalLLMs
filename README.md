@@ -15,7 +15,7 @@ A multi-provider RAG assistant for asking questions about legal contracts. Uploa
 ```bash
 python -m venv .venv
 .venv\Scripts\activate        # or `source .venv/bin/activate` on macOS/Linux
-pip install -r requirements.txt
+pip install -r requirements-dev.txt   # dev + test deps; production images use requirements.txt
 copy .env.example .env        # or `cp` on macOS/Linux
 ```
 

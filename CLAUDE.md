@@ -169,7 +169,12 @@ sample-only user's typed question still goes to the free providers.
 ## Commands
 - Setup (Windows): `python -m venv .venv`, `.venv\Scripts\activate`,
   `pip install -r requirements-dev.txt` (prod pins + pytest; the prod image uses
-  `requirements.txt`). Until the Docker commit lands: `pip install -r requirements.txt`.
+  `requirements.txt`).
+- Docker: `docker build -t legalllms .`. The image bakes in all-MiniLM-L6-v2
+  (`HF_HOME=/opt/huggingface`, `HF_HUB_OFFLINE=1`), so embedding never needs the network;
+  CPU-only torch. The entrypoint chowns the data dirs, then drops to uid 10001. From Git
+  Bash, prefix `docker run` with `MSYS_NO_PATHCONV=1`, or `-e X=/app/...` paths get
+  rewritten to Windows paths.
 - Tests: `pytest` (~60s; `pytest.ini` sets `pythonpath=.` and `testpaths=tests`).
   One file: `pytest tests/test_provider_validation.py -q`.
 - Tests must never touch `./auth.db`, `./chroma_db` or `./logs`: point
