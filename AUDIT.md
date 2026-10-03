@@ -370,3 +370,43 @@ Why it matters: the parts that failed in this audit are exactly the parts with n
 10. **You can't operate it.** Shallow health check, no metrics/alerts/error tracking, questions logged in plaintext on ephemeral disk with no latency/tokens/owner, and a backup procedure that exists only as one lucky test. (O-3, O-4, D-3)
 
 Just outside the top 10 (real, but they don't block a first paying customer): no conversation memory (A-7), raw-markdown/developer-facing UI and ID-style citations (U-1, U-2), thin first-run/error UX (U-3), 512 MB memory headroom (R-3), sync-thread starvation risk (R-2), disk-fill exposure (D-4), untested mobile (U-4), test-suite gaps (T-2).
+
+## Sprint 2 decisions (recorded 2026-09-29)
+
+Chunking (AUDIT B-7/B-8) moves to Sprint 2; Sprint 1 finishes with Docker, security leftovers and deploy.
+Context: the Sprint 1 retrieval eval (`scripts/eval_retrieval.py`, commit 684d72a) scored 100% hit@3 on
+all 15 questions, so it cannot measure a chunking change. Its baseline: the 60-page Caltrans exhibit
+yields 1,026 extractable words in 2 chunks (291 and 735 words), and every answer about it means reading
+the whole document; 59 of its 60 pages are scans with only a 12-word text overlay.
+
+1. **Eval first (the first Sprint 2 task).** Add a long, public contract with a real text layer to
+   `scripts/eval_questions.json`, with questions whose answers sit deep in the document, so before/after
+   numbers for the chunking changes mean something.
+2. **Sub-chunks of 180-220 words with 40-word overlap.** Keep section/clause chunking; split any
+   section longer than that at paragraph, then sentence boundaries. Reason (measured): all-MiniLM-L6-v2
+   embeds only the first 256 tokens, about 185 words of contract prose, so 400-500-word chunks would be
+   mostly invisible to semantic search.
+3. **`SECTION_PATTERN` must match at line start.** Today any line of 12 words or fewer that contains
+   "section", "article", "part", "clause", ... anywhere becomes a heading (the Caltrans exhibit split on
+   "...see Section 6.09.03.00 of the R/W M..."), and once any heading is found no size cap applies.
+4. **Cap `fetch_parent_section`.** Return the matched sub-chunk and its neighbours, not a whole section,
+   and say so in the tool result.
+5. **Page numbers on PDF chunks.** Record the page(s) of every PDF chunk; use them in citation labels
+   ("p. 12") and inspector jumps.
+6. **OCR for scanned PDFs.** Scans currently get 422 `no_text` (or, like the Caltrans exhibit, only
+   their text overlays are indexed).
+7. **Re-ingest existing data (C3).** Stamp chunks with a chunker version; when it changes, re-chunk each
+   user's documents from the stored originals within that user's own collection only; idempotent;
+   missing originals are reported, not crashed on.
+
+## SPRINT2_BACKLOG (findings logged during Sprint 1, not fixed in it)
+
+- **OCR for scanned PDFs.** The 60-page Caltrans exhibit is 59 scanned pages plus one text page, so
+  C1's 100% hit@3 says nothing about real scanned contracts: their text is never indexed (only the
+  per-page overlays are). Same as decision 6 above; this is the evidence.
+- **Eval coverage: long born-digital documents with few headings.** The eval has no long
+  text-layer document, and none where headings are sparse, which is exactly where the uncapped
+  heading path produces giant chunks. Add questions on such a document before C2 (decision 1).
+- **No paid fallback provider for uploads.** The pilot `.env` sets only `PRIMARY_PROVIDER=anthropic`
+  (no `FALLBACK_PROVIDER`, no OpenAI/DeepSeek key), so any Anthropic outage, rate limit or billing
+  stop makes every upload question fail with `unavailable`. Add a second paid vendor with prices set.

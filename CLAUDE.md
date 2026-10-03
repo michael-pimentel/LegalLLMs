@@ -215,12 +215,15 @@ sample-only user's typed question still goes to the free providers.
   Step 3 — frontend correctness: `api()`, inline errors, upload no_text/busy/reset, chat
   Retry/countdown/budget lock/timeout, citation labels, backend banner, run-dev.bat,
   JSON 500s.
-- Next: Phase 0.6 — real Docker build, then commit the Docker files (`Dockerfile`,
-  `docker-entrypoint.sh`, requirements split, `.dockerignore`, `.gitattributes`), which
-  stay uncommitted until a build passes (`.dockerignore` should also exclude `scripts/`
-  and `.venv-e2e`; `.gitattributes` could add `*.bat text eol=crlf`). Phase 3, rest —
-  step 4 UX polish, opt-in X-Forwarded-For trust, untrusted-chunk framing. Phase 4 — tests, `render.yaml`
-  (leave `ENV` unset or `production`), `DEPLOY.md`. Phase 5 — deploy and verify.
+  Retrieval eval baseline (C1, 684d72a).
+- Next (Sprint 1 finish, in order): S1 Docker boot + checks (non-root, healthcheck,
+  signup/sample/chat, data survives restart, image size), then commit the Docker files;
+  S2 opt-in X-Forwarded-For trust (`TRUST_PROXY`, default off) + untrusted-chunk framing
+  in `agent/prompts.py`; S3 `render.yaml` (`ENV=production`, `TRUST_PROXY`, all data
+  paths under /app/storage), DEPLOY.md secrets table, `scripts/check_models.py`; S4
+  deploy and verify. Step 4 UX polish is deferred.
+- Sprint 2: chunking (C2 cap, C3 re-ingest) and the rest are in AUDIT.md > "Sprint 2
+  decisions" and "SPRINT2_BACKLOG".
 - Still open from AUDIT.md: no OCR, DOCX tables dropped, stale chunks on re-upload,
   filename-stem collisions, strict UTF-8 .txt, no document/account deletion, no
   password reset, backups not scripted.
