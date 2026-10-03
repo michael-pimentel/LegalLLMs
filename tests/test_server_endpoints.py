@@ -30,9 +30,10 @@ from fastapi.testclient import TestClient
 
 import auth
 import server
+from ingest.embed_store import ChromaIngestor
 from providers.base import LLMResponse, Usage
 from providers.resilient import ProviderRouter, RetryConfig
-from tests._stubs import BASE_ENV, answer, busy, failure, make_registry, make_stubs
+from tests._stubs import BASE_ENV, answer, busy, failure, hash_embedding, make_registry, make_stubs
 from usage import UsageLimiter
 
 # auth.py only runs init_db() once, at its own first import anywhere in the
@@ -51,11 +52,16 @@ def _isolated_server_state(monkeypatch):
     """Every test starts with clean rate-limit state, a fast network-free embedder,
     stub providers (never the network), and a fresh generous usage limiter."""
     server._auth_attempts.clear()
-    monkeypatch.setattr(
-        server.ingestor, "_embed_texts", lambda texts: [server.ingestor._hash_embedding(t) for t in texts]
-    )
+    monkeypatch.setattr(server.ingestor, "_embed_texts", lambda texts: [hash_embedding(t) for t in texts])
     _install(monkeypatch, make_stubs())
     LOG_PATH.unlink(missing_ok=True)
+
+
+def _real_embed_path(monkeypatch, embedder) -> None:
+    """Undo the fixture's stub: the ingestor's real _embed_texts, with `embedder` as the
+    model (None = not loaded; an object whose encode() raises = failing)."""
+    monkeypatch.setattr(server.ingestor, "_embed_texts", ChromaIngestor._embed_texts.__get__(server.ingestor))
+    monkeypatch.setattr(server.ingestor, "embedder", embedder)
 
 
 def _install(monkeypatch, stubs, *, limiter=None, retry=None):
@@ -924,7 +930,7 @@ def test_public_health_never_leaks_provider_names_reasons_models_or_keys(client,
 ])
 def test_public_health_is_503_only_when_a_local_dependency_is_broken(client, monkeypatch, break_it, check) -> None:
     if break_it == "embedder":
-        monkeypatch.setattr(server.ingestor, "embedder", None)
+        _real_embed_path(monkeypatch, None)
     elif break_it == "chroma":
         class BrokenCollection:
             def count(self):
@@ -945,7 +951,7 @@ def test_a_broken_local_dependency_wins_over_provider_trouble(client, monkeypatc
     stubs = make_stubs()
     _all_free_down(stubs)
     _install(monkeypatch, stubs)
-    monkeypatch.setattr(server.ingestor, "embedder", None)
+    _real_embed_path(monkeypatch, None)
 
     res = client.get("/api/health")
 
@@ -1153,3 +1159,127 @@ def test_startup_does_not_warn_when_the_spend_cap_is_set(monkeypatch, caplog) ->
         server._log_startup_config()
 
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+# --- client IP behind a proxy (TRUST_PROXY) ------------------------------------------------------------
+
+def _signup_from(client, n: int, xff: str):
+    return client.post("/api/signup", headers={"X-Forwarded-For": xff},
+                       json={"email": f"xff-{n}-{abs(hash(xff))}@example.com", "password": "hunter22"})
+
+
+def test_without_trust_proxy_a_spoofed_x_forwarded_for_is_ignored(client, monkeypatch) -> None:
+    monkeypatch.setattr(server, "TRUST_PROXY", False)
+    monkeypatch.setattr(server, "SIGNUP_ATTEMPT_LIMIT", 3)
+
+    codes = [_signup_from(client, n, f"203.0.113.{n}").status_code for n in range(4)]
+
+    assert codes == [200, 200, 200, 429]  # one bucket (the TCP peer) whatever the header says
+
+
+def test_with_trust_proxy_each_client_ip_gets_its_own_bucket(client, monkeypatch) -> None:
+    monkeypatch.setattr(server, "TRUST_PROXY", True)
+    monkeypatch.setattr(server, "SIGNUP_ATTEMPT_LIMIT", 2)
+
+    first = [_signup_from(client, n, "198.51.100.7").status_code for n in range(3)]
+    second = [_signup_from(client, n + 10, "198.51.100.8").status_code for n in range(2)]
+
+    assert first == [200, 200, 429] and second == [200, 200]
+
+
+def test_with_trust_proxy_only_the_hop_the_proxy_appended_counts(client, monkeypatch) -> None:
+    """Render appends the connecting IP; whatever the client put before it is forgeable."""
+    monkeypatch.setattr(server, "TRUST_PROXY", True)
+    monkeypatch.setattr(server, "SIGNUP_ATTEMPT_LIMIT", 2)
+
+    codes = [_signup_from(client, n, f"10.0.0.{n}, 192.0.2.44").status_code for n in range(3)]
+
+    assert codes == [200, 200, 429]
+
+
+@pytest.mark.parametrize("value, on", [(None, False), ("", False), ("0", False), ("false", False),
+                                       ("1", True), ("true", True), ("yes", True)])
+def test_trust_proxy_is_off_unless_explicitly_set(value, on) -> None:
+    assert server._env_flag(value) is on
+
+
+# --- the local embedder is the only embedder -----------------------------------------------------------
+
+class _FailingEmbedder:
+    def encode(self, texts, convert_to_numpy=True):
+        raise RuntimeError("model crashed (simulated)")
+
+
+@pytest.fixture
+def no_network(monkeypatch):
+    """Fails on any outbound HTTP request or socket connect, with cloud-embedding keys
+    present, so a fallback (had one survived) would have tried."""
+    import socket
+
+    import requests
+
+    attempts = []
+    real_connect = socket.socket.connect
+
+    def refuse(*args, **kwargs):
+        attempts.append(args[:2])
+        raise AssertionError("network call attempted")
+
+    def connect_loopback_only(sock, address):
+        # asyncio's self-pipe on Windows (used by TestClient) connects over loopback.
+        if isinstance(address, tuple) and address[0] in ("127.0.0.1", "::1", "localhost"):
+            return real_connect(sock, address)
+        return refuse(sock, address)
+
+    monkeypatch.setattr(requests.Session, "request", refuse)
+    monkeypatch.setattr(socket.socket, "connect", connect_loopback_only)
+    for name in ("HF_TOKEN", "HF_API_KEY", "OPENAI_API_KEY"):
+        monkeypatch.setenv(name, "test-key-not-real")
+    return attempts
+
+
+def _assert_embedder_unavailable(res) -> None:
+    assert res.status_code == 503, res.text
+    assert res.json() == {"detail": server.EMBEDDER_UNAVAILABLE_MESSAGE, "code": "embedder_unavailable"}
+    assert res.headers.get("retry-after") == "60"
+
+
+@pytest.mark.parametrize("embedder", [None, _FailingEmbedder()], ids=["not loaded", "encode fails"])
+def test_upload_is_503_embedder_unavailable_and_leaves_no_file(client, no_network, monkeypatch, embedder) -> None:
+    token = _signup(client, f"embed-up-{embedder is None}@example.com")
+    _real_embed_path(monkeypatch, embedder)
+
+    res = client.post("/api/upload", headers=_auth(token), files={"file": ("new.txt", b"Section 1 Term\nOne year.", "text/plain")})
+
+    _assert_embedder_unavailable(res)
+    assert _owner_files(token) == []
+    assert no_network == []
+
+
+def test_chat_is_503_embedder_unavailable_with_no_network_call(client, no_network, monkeypatch) -> None:
+    token = _user_with_upload(client, "embed-chat@example.com")  # indexed while the embedder worked
+    _real_embed_path(monkeypatch, _FailingEmbedder())
+
+    res = _chat(client, token)
+
+    _assert_embedder_unavailable(res)
+    assert no_network == []
+    record = [r for r in _log_records() if r["event"] == "request"][-1]
+    assert record["status"] == "embedder_unavailable"
+
+
+def test_the_sample_contract_is_503_embedder_unavailable(client, no_network, monkeypatch) -> None:
+    token = _signup(client, "embed-sample@example.com")
+    _real_embed_path(monkeypatch, _FailingEmbedder())
+
+    _assert_embedder_unavailable(client.post("/api/sample-contract", headers=_auth(token)))
+    assert no_network == []
+
+
+def test_health_reports_an_embedder_that_loads_but_cannot_embed(client, no_network, monkeypatch) -> None:
+    _real_embed_path(monkeypatch, _FailingEmbedder())
+
+    res = client.get("/api/health")
+
+    assert res.status_code == 503 and res.json()["checks"]["embedder"] == "fail"
+    assert no_network == []

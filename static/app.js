@@ -16,7 +16,7 @@ const INCOMPLETE_MESSAGE = "This answer may be incomplete. Try a narrower questi
 // Used only if an at_capacity response somehow arrives without Retry-After.
 const FALLBACK_CAPACITY_WAIT_SECONDS = 60;
 // Chat failures that a plain resend can fix get a Retry button.
-const RETRYABLE_CHAT_CODES = new Set(["busy", "unavailable", "sample_unavailable", "timeout", "offline", "network"]);
+const RETRYABLE_CHAT_CODES = new Set(["busy", "unavailable", "sample_unavailable", "embedder_unavailable", "timeout", "offline", "network"]);
 // Chat failures that read as "Error: ..."; the rest are expected, explainable conditions.
 const ERROR_CHAT_CODES = new Set(["error", "server_error", "bad_response"]);
 

@@ -2,15 +2,16 @@ from __future__ import annotations
 
 import logging
 
+import pytest
+
 from ingest import embed_store as embed_store_module
-from ingest.embed_store import ChromaIngestor
+from ingest.embed_store import ChromaIngestor, EmbedderUnavailable
+from tests._stubs import hash_embedding
 
 
-def test_warns_with_load_error_when_sentence_transformers_model_fails_to_load(tmp_path, monkeypatch, caplog) -> None:
-    load_error = OSError("could not reach huggingface.co to download model files")
-
+def test_a_model_that_fails_to_load_is_logged_loudly_and_never_worked_around(tmp_path, monkeypatch, caplog) -> None:
     def _raise_on_load(model_name: str):
-        raise load_error
+        raise OSError("could not reach huggingface.co to download model files")
 
     monkeypatch.setattr(embed_store_module, "SentenceTransformer", _raise_on_load)
 
@@ -18,9 +19,78 @@ def test_warns_with_load_error_when_sentence_transformers_model_fails_to_load(tm
         ingestor = ChromaIngestor(persist_dir=tmp_path / "chroma_db", embedding_model="all-MiniLM-L6-v2")
 
     assert ingestor.embedder is None
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert any("EMBEDDER UNAVAILABLE" in m and "all-MiniLM-L6-v2" in m and "huggingface.co" in m for m in errors)
+    with pytest.raises(EmbedderUnavailable):
+        ingestor._embed_texts(["some contract text"])
+    assert ingestor.embedder_healthy() is False
 
-    messages = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
-    assert any("all-MiniLM-L6-v2" in msg and "could not reach huggingface.co" in msg for msg in messages)
+
+# --- embeddings never leave the server ----------------------------------------
+
+class _FailingEmbedder:
+    def encode(self, texts, convert_to_numpy=True):
+        raise RuntimeError("CUDA out of memory (simulated)")
+
+
+class _WorkingEmbedder:
+    def encode(self, texts, convert_to_numpy=True):
+        import numpy as np
+
+        return np.array([hash_embedding(t) for t in texts])
+
+
+def _ingestor_without_model(tmp_path, monkeypatch, embedder):
+    """Built with a stub model class, so construction never loads (or checks for) the real
+    model; the test then controls exactly what embedding does."""
+    monkeypatch.setattr(embed_store_module, "SentenceTransformer", lambda name: embedder)
+    return ChromaIngestor(persist_dir=tmp_path / "chroma_db", embedding_model="all-MiniLM-L6-v2")
+
+
+@pytest.fixture
+def no_network(monkeypatch):
+    """Fails the test if anything tries an HTTP request or opens a socket, and puts
+    cloud-embedding keys in the environment so a fallback would have had them."""
+    attempts = []
+    import socket
+
+    import requests
+
+    def refuse(*args, **kwargs):
+        attempts.append(args[:2])
+        raise AssertionError("network call attempted")
+
+    monkeypatch.setattr(requests.Session, "request", refuse)
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    for name in ("HF_TOKEN", "HF_API_KEY", "OPENAI_API_KEY"):
+        monkeypatch.setenv(name, "test-key-not-real")
+    return attempts
+
+
+@pytest.mark.parametrize("embedder", [None, _FailingEmbedder()], ids=["not loaded", "encode fails"])
+def test_a_broken_embedder_raises_with_no_fallback_and_no_network_call(tmp_path, monkeypatch, no_network, embedder) -> None:
+    ingestor = _ingestor_without_model(tmp_path, monkeypatch, embedder)
+
+    with pytest.raises(EmbedderUnavailable):
+        ingestor._embed_texts(["Section 1 Term\nThe term is one year."])
+    assert ingestor.embedder_healthy() is False
+    assert no_network == []
+
+
+def test_the_local_embedder_is_used_when_it_works(tmp_path, monkeypatch, no_network) -> None:
+    ingestor = _ingestor_without_model(tmp_path, monkeypatch, _WorkingEmbedder())
+
+    assert ingestor._embed_texts(["a"]) == [hash_embedding("a")]
+    assert ingestor.embedder_healthy() is True
+    assert no_network == []
+
+
+def test_chroma_telemetry_is_off_in_the_client_settings(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("ANONYMIZED_TELEMETRY", raising=False)  # off without relying on the env var
+
+    ingestor = ChromaIngestor(persist_dir=tmp_path / "chroma_db", embedding_model="all-MiniLM-L6-v2")
+
+    assert ingestor.client.get_settings().anonymized_telemetry is False
 
 
 # --- hybrid (RRF) retrieval ---------------------------------------------------
@@ -108,9 +178,8 @@ def test_owner_scoping_prevents_cross_user_access(tmp_path, monkeypatch) -> None
     without colliding, and neither owner's query/list/fetch calls can ever
     surface the other owner's chunks — even by guessing a chunk id."""
     ingestor = ChromaIngestor(persist_dir=tmp_path / "chroma_db", embedding_model="all-MiniLM-L6-v2")
-    # Avoid any network/model-download dependency in tests: reuse the class's
-    # own zero-dependency hash embedding instead of loading sentence-transformers.
-    monkeypatch.setattr(ingestor, "_embed_texts", lambda texts: [ingestor._hash_embedding(t) for t in texts])
+    # Avoid any model dependency in tests: a deterministic hash embedding stands in.
+    monkeypatch.setattr(ingestor, "_embed_texts", lambda texts: [hash_embedding(t) for t in texts])
 
     alice_dir = tmp_path / "alice"
     alice_dir.mkdir()

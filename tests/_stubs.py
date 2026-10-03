@@ -2,10 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
+import math
+import re
 from typing import Any
 
 from providers.base import BaseLLMProvider, LLMResponse, ProviderError, Usage
 from providers.registry import ProviderRegistry, load_routing_config
+
+
+def hash_embedding(text: str, dim: int = 256) -> list[float]:
+    """A deterministic, network-free stand-in for the embedding model in tests (bag of
+    hashed words). Production has no such fallback: it's local model or 503."""
+    vector = [0.0] * dim
+    for token in re.findall(r"[A-Za-z0-9]{2,}", text.lower()):
+        vector[int(hashlib.md5(token.encode("utf-8")).hexdigest()[:8], 16) % dim] += 1.0
+    norm = math.sqrt(sum(v * v for v in vector))
+    return [v / norm for v in vector] if norm else vector
 
 # A complete, valid routing environment: paid primary + fallback (different vendors),
 # and the three free sample providers. Every provider has its model and (if paid) prices.

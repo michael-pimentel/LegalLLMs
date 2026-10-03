@@ -26,7 +26,7 @@ import auth
 from agent import AgentLoop
 from agent.logging import AgentLogger
 from agent.loop import DEFAULT_DEADLINE_SECONDS, MAX_TOOL_ITERATIONS, EmptyAnswerError
-from ingest.embed_store import ChromaIngestor
+from ingest.embed_store import ChromaIngestor, EmbedderUnavailable
 from ingest.parse_documents import read_text_from_path
 from providers import (
     SPECS,
@@ -83,11 +83,12 @@ def _log_startup_config() -> None:
         for pid in paid
     )
     logger.info(
-        "startup config: env=%s csp=%s primary=%s fallback=%s sample_providers=%s models=[%s] paid_prices_usd_per_mtok_in/out=[%s] "
+        "startup config: env=%s csp=%s trust_proxy=%s primary=%s fallback=%s sample_providers=%s models=[%s] paid_prices_usd_per_mtok_in/out=[%s] "
         "global_daily_spend_cap_usd=%s user_daily_token_budget=%s request_token_ceiling=%s max_output_tokens=%s "
         "agent_max_iterations=%s agent_deadline_seconds=%s max_question_chars=%s",
         "production" if IS_PRODUCTION else "development",
         "report-only" if CSP_REPORT_ONLY else "enforced",
+        "on" if TRUST_PROXY else "off",
         routing_config.primary or "-", routing_config.fallback or "-", ",".join(routing_config.sample) or "-",
         models or "-", prices or "-",
         usage_limiter.global_daily_spend_cap_usd, usage_limiter.user_daily_token_budget,
@@ -241,9 +242,32 @@ _auth_attempts: dict[str, list[float]] = defaultdict(list)
 _auth_attempts_lock = Lock()
 
 
+def _env_flag(value: str | None) -> bool:
+    return (value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+# Set TRUST_PROXY=1 only behind exactly one trusted reverse proxy that appends the
+# connecting client's IP to X-Forwarded-For (Render's edge does). Off by default.
+TRUST_PROXY = _env_flag(os.getenv("TRUST_PROXY"))
+
+
+def _client_ip(request: Request) -> str:
+    """The IP the per-IP limits key on.
+
+    TRUST_PROXY off: the TCP peer; X-Forwarded-For is ignored, since any client can send it.
+    TRUST_PROXY on: the LAST X-Forwarded-For entry, the address the trusted proxy saw and
+    appended. Earlier entries are whatever the client sent, so they are never used.
+    (uvicorn's own proxy handling stays off: with forwarded_allow_ips="*", which Render's
+    changing proxy IPs would require, it takes the FIRST entry, which the client controls.)"""
+    if TRUST_PROXY:
+        hops = [h.strip() for h in ",".join(request.headers.getlist("x-forwarded-for")).split(",") if h.strip()]
+        if hops:
+            return hops[-1]
+    return request.client.host if request.client else "unknown"
+
+
 def _check_auth_rate_limit(request: Request, bucket: str, limit: int) -> None:
-    ip = request.client.host if request.client else "unknown"
-    key = f"{bucket}:{ip}"
+    key = f"{bucket}:{_client_ip(request)}"
     now = time.monotonic()
     with _auth_attempts_lock:
         attempts = _auth_attempts[key]
@@ -333,7 +357,7 @@ def _local_checks() -> dict[str, str]:
     return {
         "database": _check("database", _check_db),
         "chroma": _check("chroma", lambda: ingestor.collection.count() >= 0),
-        "embedder": _check("embedder", lambda: ingestor.embedder is not None),
+        "embedder": _check("embedder", lambda: ingestor.embedder_healthy()),
     }
 
 
@@ -516,6 +540,20 @@ def get_chunk_details(chunk_id: str, owner: str = Depends(auth.get_current_user)
     }
 
 
+EMBEDDER_UNAVAILABLE_MESSAGE = "Document search is temporarily unavailable. Please try again in a few minutes."
+
+
+def _embedder_unavailable_error() -> ApiError:
+    return ApiError(503, "embedder_unavailable", EMBEDDER_UNAVAILABLE_MESSAGE, retry_after=60)
+
+
+def _require_embedder() -> None:
+    """Refuse before writing anything when the local embedding model isn't loaded
+    (the failure itself is logged loudly by the ingestor)."""
+    if ingestor.embedder is None:
+        raise _embedder_unavailable_error()
+
+
 ALLOWED_UPLOAD_EXTENSIONS = {".pdf", ".docx", ".txt"}
 NO_TEXT_MESSAGE = "No readable text found. Scanned PDFs aren't supported yet."
 UNREADABLE_FILE_MESSAGE = (
@@ -552,10 +590,12 @@ def upload_document(file: UploadFile = File(...), owner: str = Depends(auth.get_
             status_code=400,
             detail=f"Unsupported file type '{suffix}'. Allowed: {', '.join(sorted(ALLOWED_UPLOAD_EXTENSIONS))}",
         )
+    _require_embedder()
 
     user_dir = DATA_DIR / owner
     user_dir.mkdir(parents=True, exist_ok=True)
     dest_path = user_dir / Path(file.filename).name
+    is_new_file = not dest_path.exists()
     # Staged next to its destination and moved into place only once it has readable
     # text: a scanned PDF must leave nothing behind, and must not overwrite an earlier
     # document with the same name. (Any readable text yields at least one chunk.)
@@ -578,6 +618,10 @@ def upload_document(file: UploadFile = File(...), owner: str = Depends(auth.get_
 
     try:
         chunks_count = ingestor.ingest_file(dest_path, owner=owner, force=True)
+    except EmbedderUnavailable:
+        if is_new_file:
+            dest_path.unlink(missing_ok=True)  # don't leave a file with no chunks behind
+        raise _embedder_unavailable_error()
     except Exception:
         logger.exception("Failed to ingest upload owner=%s filename=%s", owner, file.filename)
         raise HTTPException(status_code=500, detail="Failed to process this document. Please try again.")
@@ -598,6 +642,7 @@ def ingest_sample_contract(owner: str = Depends(auth.get_current_user)) -> dict[
     """Lets a first-time visitor with no contract of their own see real
     results immediately, by indexing a bundled sample into their own
     workspace (fully opt-in, owner-scoped like any other upload)."""
+    _require_embedder()
     user_dir = DATA_DIR / owner
     user_dir.mkdir(parents=True, exist_ok=True)
     dest_path = user_dir / SAMPLE_CONTRACT_PATH.name
@@ -605,6 +650,8 @@ def ingest_sample_contract(owner: str = Depends(auth.get_current_user)) -> dict[
 
     try:
         chunks_count = ingestor.ingest_file(dest_path, owner=owner, force=True, bundled=True)
+    except EmbedderUnavailable:
+        raise _embedder_unavailable_error()
     except Exception:
         logger.exception("Failed to ingest sample contract owner=%s", owner)
         raise HTTPException(status_code=500, detail="Failed to load the sample contract. Please try again.")
@@ -688,6 +735,9 @@ def chat_endpoint(req: ChatRequest, owner: str = Depends(auth.get_current_user))
             raise ApiError(503, "busy", "The assistant is busy right now. Please try again in a moment.", retry_after=5)
         outcome = "error"
         raise ApiError(500, "error", "Something went wrong answering your question. Please try again.")
+    except EmbedderUnavailable:
+        outcome = "embedder_unavailable"
+        raise _embedder_unavailable_error()
     except EmptyAnswerError:
         outcome = "error"
         logger.error("empty answer after retry owner=%s provider=%s model=%s", owner, meter.last_provider, meter.last_model)
@@ -771,8 +821,8 @@ def read_root():
 if __name__ == "__main__":
     import uvicorn
     port = int(os.getenv("PORT", "8000"))
-    # The container is only reachable through Render's own edge proxy (never
-    # directly from the internet), so trusting X-Forwarded-For from any peer
-    # is safe here and is required for the per-IP auth rate limiter above to
-    # see real client IPs instead of Render's internal proxy IP.
-    uvicorn.run("server:app", host="0.0.0.0", port=port, reload=False, forwarded_allow_ips="*")
+    # uvicorn never rewrites the client address from X-Forwarded-For. Behind Render the
+    # proxy IPs aren't fixed, so forwarded_allow_ips would have to be "*", and then
+    # uvicorn takes the FIRST X-Forwarded-For entry, which any client can forge.
+    # TRUST_PROXY instead makes _client_ip() use the LAST entry (the one Render appends).
+    uvicorn.run("server:app", host="0.0.0.0", port=port, reload=False, proxy_headers=False)

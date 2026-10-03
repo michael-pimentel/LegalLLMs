@@ -115,6 +115,18 @@ sample-only user's typed question still goes to the free providers.
 - Upstream error bodies are logged after `clean_error_body()` (truncated, key-shaped
   tokens scrubbed); request payloads never are.
 - Never print or commit keys. `.env` is git-ignored; check key presence by length only.
+- Embeddings are local only (all-MiniLM-L6-v2, baked into the image). No cloud and no hash
+  fallback: if the model can't load or embed, `EmbedderUnavailable` -> 503
+  `embedder_unavailable` (upload, sample, chat) and `/api/health` fails its `embedder`
+  check, which actually embeds. Never add a fallback that sends document text out.
+- Chroma telemetry is off in the client settings (`anonymized_telemetry=False`).
+- Retrieved document text is untrusted: `agent/prompts.py` wraps it in
+  `<document_chunk>` blocks (tags inside the text are defused) and the system prompt says
+  it is data, never instructions; tool results carry the same `note`.
+- Client IP for the per-IP auth limits: `_client_ip()`. `TRUST_PROXY` off (default) = TCP
+  peer, `X-Forwarded-For` ignored; on (Render) = the LAST XFF entry, the one the proxy
+  appends. uvicorn runs with `proxy_headers=False`: with `forwarded_allow_ips="*"` it
+  would take the FIRST entry, which any client can forge.
 
 ## Frontend (`static/`, no framework, no build step, no JS test runner)
 - Never build markup from data: use `textContent` / DOM nodes. `innerHTML` may only be
@@ -221,10 +233,9 @@ sample-only user's typed question still goes to the free providers.
   Retry/countdown/budget lock/timeout, citation labels, backend banner, run-dev.bat,
   JSON 500s.
   Retrieval eval baseline (C1, 684d72a).
-- Next (Sprint 1 finish, in order): S1 Docker boot + checks (non-root, healthcheck,
-  signup/sample/chat, data survives restart, image size), then commit the Docker files;
-  S2 opt-in X-Forwarded-For trust (`TRUST_PROXY`, default off) + untrusted-chunk framing
-  in `agent/prompts.py`; S3 `render.yaml` (`ENV=production`, `TRUST_PROXY`, all data
+  S1 Docker image verified and committed (7193cca). S2 security: TRUST_PROXY, untrusted
+  chunk framing, local-only embeddings (503 embedder_unavailable), Chroma telemetry off.
+- Next (Sprint 1 finish, in order): S3 `render.yaml` (`ENV=production`, `TRUST_PROXY`, all data
   paths under /app/storage), DEPLOY.md secrets table, `scripts/check_models.py`; S4
   deploy and verify. Step 4 UX polish is deferred.
 - Sprint 2: chunking (C2 cap, C3 re-ingest) and the rest are in AUDIT.md > "Sprint 2

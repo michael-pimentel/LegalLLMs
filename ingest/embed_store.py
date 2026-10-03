@@ -2,23 +2,31 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import math
 import os
 import re
 from pathlib import Path
 from typing import List
 
 import chromadb
+from chromadb.config import Settings
 
 from .chunking import ContractChunker
 from .parse_documents import iter_documents, read_text_from_path
 
 try:
     from sentence_transformers import SentenceTransformer  # type: ignore
-except Exception:  # pragma: no cover - fallback for offline environments
+except Exception:  # pragma: no cover - reported as EmbedderUnavailable, never worked around
     SentenceTransformer = None  # type: ignore
 
 logger = logging.getLogger(__name__)
+
+
+class EmbedderUnavailable(RuntimeError):
+    """The local embedding model isn't loaded, or failed to embed.
+
+    There is deliberately NO fallback: document text must never leave the server (no
+    cloud embedding API), and a silent lower-quality embedding would quietly break
+    retrieval. Callers turn this into 503 `embedder_unavailable`; /api/health reports it."""
 
 _STOPWORDS = frozenset({
     "the", "a", "an", "and", "or", "of", "to", "in", "for", "on", "with",
@@ -44,87 +52,49 @@ class ChromaIngestor:
     def __init__(self, persist_dir: str | Path | None = None, embedding_model: str = "all-MiniLM-L6-v2") -> None:
         self.persist_dir = Path(persist_dir or os.getenv("CHROMA_PERSIST_DIR", "./chroma_db"))
         self.persist_dir.mkdir(parents=True, exist_ok=True)
-        self.client = chromadb.PersistentClient(path=str(self.persist_dir))
+        # Chroma's anonymized usage telemetry is off in code, not only via the
+        # ANONYMIZED_TELEMETRY env var (which defaults to on).
+        self.client = chromadb.PersistentClient(
+            path=str(self.persist_dir), settings=Settings(anonymized_telemetry=False)
+        )
         self.collection = self.client.get_or_create_collection(name="legal_contracts")
         self.chunker = ContractChunker()
         self.embedding_model = embedding_model
         self.embedder = None
         if SentenceTransformer is None:
-            logger.warning(
-                "sentence-transformers is not installed; falling back to a hash-based "
-                "bag-of-words embedding. Retrieval quality will be significantly worse "
-                "than the intended '%s' embeddings.",
-                embedding_model,
+            logger.error(
+                "EMBEDDER UNAVAILABLE: sentence-transformers is not installed; uploads and "
+                "questions will fail with 503 embedder_unavailable."
             )
         else:
             try:
                 self.embedder = SentenceTransformer(embedding_model)
             except Exception as exc:
-                logger.warning(
-                    "Failed to load sentence-transformers model '%s' (%s); falling back "
-                    "to a hash-based bag-of-words embedding. Retrieval quality will be "
-                    "significantly worse.",
+                logger.error(
+                    "EMBEDDER UNAVAILABLE: could not load the local model '%s' (%s); uploads "
+                    "and questions will fail with 503 embedder_unavailable.",
                     embedding_model,
                     exc,
                 )
                 self.embedder = None
 
     def _embed_texts(self, texts: List[str]) -> List[List[float]]:
-        # 1. Local SentenceTransformers (if loaded)
-        if self.embedder is not None:
-            try:
-                return self.embedder.encode(texts, convert_to_numpy=True).tolist()  # type: ignore[union-attr]
-            except Exception as exc:
-                logger.warning("sentence-transformers encode() failed (%s); trying cloud fallback.", exc)
+        """Local model only. Raises EmbedderUnavailable instead of falling back."""
+        if self.embedder is None:
+            raise EmbedderUnavailable(f"the local embedding model '{self.embedding_model}' is not loaded")
+        try:
+            return self.embedder.encode(texts, convert_to_numpy=True).tolist()  # type: ignore[union-attr]
+        except Exception as exc:
+            logger.error("EMBEDDER FAILED: local encode() raised %s; no fallback, refusing to embed", type(exc).__name__)
+            raise EmbedderUnavailable(f"the local embedding model failed: {type(exc).__name__}") from exc
 
-        # 2. HuggingFace Inference API (Free Cloud API)
-        hf_token = os.getenv("HF_TOKEN") or os.getenv("HF_API_KEY")
-        if hf_token:
-            try:
-                import requests
-                headers = {"Authorization": f"Bearer {hf_token}"}
-                api_url = f"https://api-inference.huggingface.co/pipeline/feature-extraction/{self.embedding_model}"
-                resp = requests.post(api_url, json={"inputs": texts}, headers=headers, timeout=15)
-                if resp.status_code == 200:
-                    embeddings = resp.json()
-                    if isinstance(embeddings, list) and len(embeddings) == len(texts):
-                        return embeddings
-            except Exception as exc:
-                logger.warning("HuggingFace Inference API embedding failed (%s); trying fallback.", exc)
-
-        # 3. OpenAI Embeddings API (if OPENAI_API_KEY is present)
-        openai_key = os.getenv("OPENAI_API_KEY")
-        if openai_key:
-            try:
-                import requests
-                headers = {"Authorization": f"Bearer {openai_key}"}
-                resp = requests.post(
-                    "https://api.openai.com/v1/embeddings",
-                    json={"input": texts, "model": "text-embedding-3-small"},
-                    headers=headers,
-                    timeout=15,
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    return [item["embedding"] for item in data.get("data", [])]
-            except Exception as exc:
-                logger.warning("OpenAI embedding API failed (%s); falling back to hash embedding.", exc)
-
-        # 4. Zero-dependency Hash-based bag-of-words fallback
-        return [self._hash_embedding(text) for text in texts]
-
-    def _hash_embedding(self, text: str) -> List[float]:
-        tokens = re.findall(r"[A-Za-z0-9]{2,}", text.lower())
-        dim = 256
-        vector = [0.0] * dim
-        for token in tokens:
-            digest = hashlib.md5(token.encode("utf-8")).hexdigest()
-            index = int(digest[:8], 16) % dim
-            vector[index] += 1.0
-        norm = math.sqrt(sum(value * value for value in vector))
-        if norm == 0:
-            return [0.0] * dim
-        return [value / norm for value in vector]
+    def embedder_healthy(self) -> bool:
+        """For /api/health: the model is loaded AND embeds right now (a ~ms probe)."""
+        try:
+            self._embed_texts(["health check"])
+            return True
+        except EmbedderUnavailable:
+            return False
 
     def _file_hash(self, path: Path) -> str:
         hasher = hashlib.sha256()

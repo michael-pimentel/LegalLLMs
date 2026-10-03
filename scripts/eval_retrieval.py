@@ -20,8 +20,8 @@ from __future__ import annotations
 
 import os
 
-# Before anything imports the ingest code: no cloud embedding fallbacks (they would
-# send document text to Hugging Face or OpenAI), and no Chroma telemetry.
+# Before anything imports the ingest code. The app no longer has cloud embedding
+# fallbacks; blanking these keys anyway keeps the eval safe if one ever came back.
 for _name in ("HF_TOKEN", "HF_API_KEY", "OPENAI_API_KEY"):
     os.environ[_name] = ""
 os.environ["ANONYMIZED_TELEMETRY"] = "False"
