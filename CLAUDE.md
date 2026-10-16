@@ -200,6 +200,12 @@ sample-only user's typed question still goes to the free providers.
 - Manual live scripts (need keys, may cost money, not collected by pytest):
   `tests/smoke_*.py`. `tests/cross_provider_eval.py` is broken (`AgentLoop` now requires
   `owner=`).
+- Pre-deploy model check (manual, needs keys):
+  `.venv\Scripts\python scripts/check_models.py --render-yaml render.yaml` runs the
+  startup validation (listed + 1-token probe) on render.yaml's settings with only the
+  local API keys; `--no-probe` lists only (free), `--list <provider>` prints model ids.
+  Exit 0 = /api/health would be `ok`. `tests/test_check_models.py` also pins render.yaml
+  (production, TRUST_PROXY, paths under the disk, policy-valid routing, no key values).
 - Retrieval eval (manual, not in the pytest run, no LLM calls):
   `.venv\Scripts\python scripts/eval_retrieval.py [--json-out f.json] [--compare f.json]`.
   Questions in `scripts/eval_questions.json` (expected = exact phrase; the script refuses
@@ -235,9 +241,13 @@ sample-only user's typed question still goes to the free providers.
   Retrieval eval baseline (C1, 684d72a).
   S1 Docker image verified and committed (7193cca). S2 security: TRUST_PROXY, untrusted
   chunk framing, local-only embeddings (503 embedder_unavailable), Chroma telemetry off.
-- Next (Sprint 1 finish, in order): S3 `render.yaml` (`ENV=production`, `TRUST_PROXY`, all data
-  paths under /app/storage), DEPLOY.md secrets table, `scripts/check_models.py`; S4
-  deploy and verify. Step 4 UX polish is deferred.
+  S3 deploy config: `render.yaml` rewritten for the current app (pilot routing: uploads ->
+  Anthropic Haiku, sample -> groq,nvidia; Cerebras left out until it has billing),
+  DEPLOY.md runbook + secrets table + live checklist, `scripts/check_models.py`.
+- Next (Sprint 1 finish): S4 merge `sprint-1` into `main` (Render builds the connected
+  branch), deploy, run DEPLOY.md step 6. Open: `starter` is 512 MB vs ~470 MB idle
+  RSS measured on Windows (AUDIT R-3); check Metrics, else `standard`. Step 4 UX
+  polish is deferred.
 - Sprint 2: chunking (C2 cap, C3 re-ingest) and the rest are in AUDIT.md > "Sprint 2
   decisions" and "SPRINT2_BACKLOG".
 - Still open from AUDIT.md: no OCR, DOCX tables dropped, stale chunks on re-upload,
