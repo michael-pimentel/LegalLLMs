@@ -1,45 +1,95 @@
+# Render Blueprint for the LegalLLMs pilot. Runbook and secrets table: DEPLOY.md.
+#
+# Non-secret settings live here, so they're reviewed in git and every deploy's
+# "startup config:" log line can be checked against this file. API keys are
+# `sync: false`: Render asks for them when the Blueprint is created and never
+# reads them from the repo.
 services:
   - type: web
     name: legalllms-web-assistant
     runtime: docker
-    # The free plan has no persistent disk, so uploaded documents, the vector
-    # index, and pilot user accounts would all be wiped on every deploy. A
-    # pilot needs that data to survive, so this runs on the cheapest paid
-    # plan with a disk attached instead.
+    # Paid plan: the free plan has no persistent disk, so accounts, uploads, the
+    # vector index and the daily spend counters would reset on every deploy.
+    # Memory is tight: the app measured ~470 MB RSS idle on Windows (AUDIT.md R-3)
+    # and starter has 512 MB. Watch the Metrics tab after the first deploy
+    # (DEPLOY.md step 6); if it restarts with out-of-memory, move to standard.
     plan: starter
     region: oregon
+    # Public, unauthenticated, names no provider. 503 only when the DB, Chroma or
+    # the embedder is broken; a provider outage is 200 "degraded", so it can't
+    # make Render restart a healthy instance.
     healthCheckPath: /api/health
     disk:
       name: legalllms-data
-      # NOT /app/data: the Docker image bakes the repo's data/ folder
-      # (including the bundled sample contract used by /api/sample-contract)
-      # into /app/data. A volume mounted at that same path would overlay and
-      # hide that image content the moment the disk attaches, since the disk
-      # starts empty. Mounting elsewhere keeps the sample file readable from
-      # the image while all mutable pilot state lives on the actual disk.
+      # NOT /app/data: the image ships the bundled sample contract there, and a
+      # disk mounted on that path would hide it. Everything mutable lives here.
       mountPath: /app/storage
       sizeGB: 1
     envVars:
-      - key: MODEL_PROVIDER
-        value: groq
-      - key: PUBLIC_PROVIDERS_ONLY
+      # --- Mode and request handling ------------------------------------------
+      # Anything but the exact string "development" is production; set it anyway
+      # so the startup line reads env=production on purpose.
+      - key: ENV
+        value: production
+      # Render's edge appends the client IP to X-Forwarded-For; the per-IP
+      # signup/login limits use that last entry.
+      - key: TRUST_PROXY
         value: "true"
-      - key: GROQ_API_KEY
-        sync: false
-      - key: OPENROUTER_API_KEY
-        sync: false
-      - key: GEMINI_API_KEY
-        sync: false
-      - key: NVIDIA_API_KEY
-        sync: false
-      # Not used while PUBLIC_PROVIDERS_ONLY=true (chat_endpoint rejects
-      # non-free providers server-side), kept here as a one-click add if
-      # paid providers are re-enabled later.
-      - key: ANTHROPIC_API_KEY
-        sync: false
+      - key: CSP_REPORT_ONLY
+        value: "false"
+      - key: ANONYMIZED_TELEMETRY
+        value: "False"
+
+      # --- Storage: all on the persistent disk ---------------------------------
       - key: DATA_FOLDER
         value: /app/storage/uploads
       - key: CHROMA_PERSIST_DIR
         value: /app/storage/chroma_db
       - key: AUTH_DB_PATH
         value: /app/storage/auth.db
+      - key: AGENT_LOG_PATH
+        value: /app/storage/logs/agent_trace.jsonl
+
+      # --- Uploaded documents: paid providers only ------------------------------
+      - key: PRIMARY_PROVIDER
+        value: anthropic
+      # No FALLBACK_PROVIDER yet (AUDIT.md SPRINT2_BACKLOG): an Anthropic outage
+      # or billing stop makes upload questions fail. A fallback must be a
+      # different vendor (openai | deepseek) with its own key, model and prices.
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      # Check with scripts/check_models.py before changing; ids get retired.
+      - key: ANTHROPIC_MODEL
+        value: claude-haiku-4-5-20251001
+      # USD per million tokens. Required: without them the provider is disabled,
+      # since the spend cap couldn't be enforced.
+      - key: ANTHROPIC_PRICE_INPUT_PER_MTOK
+        value: "1"
+      - key: ANTHROPIC_PRICE_OUTPUT_PER_MTOK
+        value: "5"
+
+      # --- Bundled sample contract: free providers only ------------------------
+      # Never falls back to the paid provider. Cerebras is left out because the
+      # account has no billing (every call is 402); add it back here, with
+      # CEREBRAS_API_KEY and CEREBRAS_MODEL, once that changes.
+      - key: SAMPLE_PROVIDERS
+        value: groq,nvidia
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
+      # Groq's free tier limits tokens per minute per model (8000 for this one).
+      - key: GROQ_TOKENS_PER_MINUTE
+        value: "8000"
+      - key: NVIDIA_API_KEY
+        sync: false
+      - key: NVIDIA_MODEL
+        value: nvidia/nemotron-3-super-120b-a12b
+
+      # --- Cost controls (per UTC day, stored on the disk) -----------------------
+      # $0.65/day is about $20/month. Keep the provider console's spend limit as
+      # the backstop above it.
+      - key: GLOBAL_DAILY_SPEND_CAP_USD
+        value: "0.65"
+      - key: USER_DAILY_TOKEN_BUDGET
+        value: "100000"
