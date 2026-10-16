@@ -244,10 +244,13 @@ sample-only user's typed question still goes to the free providers.
   S3 deploy config: `render.yaml` rewritten for the current app (pilot routing: uploads ->
   Anthropic Haiku, sample -> groq,nvidia; Cerebras left out until it has billing),
   DEPLOY.md runbook + secrets table + live checklist, `scripts/check_models.py`.
-- Next (Sprint 1 finish): S4 merge `sprint-1` into `main` (Render builds the connected
-  branch), deploy, run DEPLOY.md step 6. Open: `starter` is 512 MB vs ~470 MB idle
-  RSS measured on Windows (AUDIT R-3); check Metrics, else `standard`. Step 4 UX
-  polish is deferred.
+  `check_models.py --render-yaml render.yaml` passed with probes on 2026-10-16 (anthropic,
+  groq, nvidia). `sprint-1` merged into `main` (fast-forward) on 2026-10-16; Render
+  builds `main`.
+- Next (Sprint 1 finish, owner): S4 create the Render Blueprint from `main`, run
+  DEPLOY.md steps 5-6. Open: `starter` is 512 MB vs ~470 MB idle RSS measured on
+  Windows (AUDIT R-3); the owner picks the plan. Step 4 UX polish is deferred.
+- Branches: Sprint 2 work goes on `sprint-2` (from `main`); merge to `main` when done.
 - Sprint 2: chunking (C2 cap, C3 re-ingest) and the rest are in AUDIT.md > "Sprint 2
   decisions" and "SPRINT2_BACKLOG".
 - Still open from AUDIT.md: no OCR, DOCX tables dropped, stale chunks on re-upload,
